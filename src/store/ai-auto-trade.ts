@@ -1174,7 +1174,7 @@ export async function runScan(): Promise<void> {
       // v2.12.62 — Edge 1 grade + zone/trap reads visible before the model answers;
       // v2.12.63 — EP4 MA stack + 出場劇本 ride the log too
       const metLog = met
-        ? ` · M.E.T. ${met.summary}${met.zones[met.leader === 'short' ? 'short' : 'long']?.text ? ` · ${met.zones[met.leader === 'short' ? 'short' : 'long']!.text}` : ''}${met.ma.summary ? ` · 均線 ${met.ma.summary}` : ''}${met.shakeout.side != null && met.shakeout.text ? ` · ${met.shakeout.text}` : ''}${met.setup.ready ? ` · ${met.setup.text}` : ''}`
+        ? ` · M.E.T. ${met.summary}${met.zones[met.leader === 'short' ? 'short' : 'long']?.text ? ` · ${met.zones[met.leader === 'short' ? 'short' : 'long']!.text}` : ''}${met.ma.summary ? ` · 均線 ${met.ma.summary}` : ''}${met.st.text ? ` · ${met.st.text}` : ''}${met.vp.text ? ` · ${met.vp.text}` : ''}${met.shakeout.side != null && met.shakeout.text ? ` · ${met.shakeout.text}` : ''}${met.setup.ready ? ` · ${met.setup.text}` : ''}`
         : ''
       st0.addLog('info', `${s.symbol} 戰略候選 — ${detail}${metLog}`)
     }

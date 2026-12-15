@@ -629,6 +629,23 @@ export function screenSymbol(s: ChartSnapshot, cfg: Record<string, StrategyTunin
         c.edge = clampN(c.edge + (c.side === pbSide ? 2 : -2), 20, 95)
       }
     }
+    // v2.12.64 — SuperTrend (core trend filter): candidates riding the
+    // SuperTrend direction +2, candidates fighting it −2 (an ATR trailing
+    // stop against your side means the timeframe's trend is not yours).
+    if (met.st.dir != null) {
+      const stSide: 'buy' | 'sell' = met.st.dir === 1 ? 'buy' : 'sell'
+      for (const c of all) {
+        c.edge = clampN(c.edge + (c.side === stSide ? 2 : -2), 20, 95)
+      }
+    }
+    // v2.12.64 — Volume Profit divergence (core flow read): a divergence
+    // already turned the MONEY before the price turned — aligned ±2.
+    if (met.vp.diverge != null) {
+      const dvSide: 'buy' | 'sell' = met.vp.diverge === 'bull' ? 'buy' : 'sell'
+      for (const c of all) {
+        c.edge = clampN(c.edge + (c.side === dvSide ? 2 : -2), 20, 95)
+      }
+    }
   }
   const best = (side: 'buy' | 'sell') =>
     all.filter((c) => c.side === side).sort((a, b) => b.edge - a.edge)[0] ?? null
@@ -671,6 +688,14 @@ export function strategyBlockText(cands: StrategyCandidate[]): string {
     if (maLine) {
       head.push(
         `[M.E.T. 均線] ${maLine} — EP4：均線不可單獨作為進場理由（需疊 ≥1 個其他優勢）；「閘門生效」側不得以均線當支撐/阻力依據（TSLA 200MA 教訓）；止損絕不放支撐面上，有第二層時藏第二層外側，第二層即跌破後的再進場計劃（每個計劃必須附再進場劇本）。`,
+      )
+    }
+    // v2.12.64 — SuperTrend + 量利線 (the two new CORE indicators) ride the
+    // header once: direction/flip age + flow slope/divergence + the trigger
+    // discipline (fresh flip = trigger-grade; divergence = money turned first)
+    if (met.st.text || met.vp.text) {
+      head.push(
+        `[M.E.T. SuperTrend·量利] ${[met.st.text, met.vp.text].filter(Boolean).join(' · ')} — SuperTrend 翻轉 ≤3 根 = 觸發級確認（跟進走勢）；量利背馳 = 資金先於價格轉向（逆背馳側棄用）；順 SuperTrend 方向者 edge 已加權，逆方向者已降權。`,
       )
     }
   }

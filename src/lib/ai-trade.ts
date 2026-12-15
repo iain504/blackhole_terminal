@@ -12,6 +12,10 @@
 
 import type { Bar } from '@/lib/market-types'
 import { detectSrLevels } from '@/lib/sr'
+// v2.12.64 — SuperTrend + Volume Profit join the auto-trade core: the same
+// pure math the chart draws feeds the snapshot the M.E.T. engine + the
+// adjudicator prompt consume (one implementation, two consumers).
+import { supertrendSeries, vptSeries } from '@/lib/indicators'
 
 // ---- chat wire types (browser ⇔ our route) --------------------------------
 
@@ -100,6 +104,18 @@ export interface ChartSnapshot {
   prevVolRatio: number | null // bar[-2] volume vs 20-bar average
   prevBarChangePct: number | null // bar[-2] close vs bar[-3] close, %
   lastBarChangePct: number | null // last bar close vs prior close, %
+  // v2.12.64 — SuperTrend + Volume Profit (VPT) core reads (computed on the
+  // FULL loaded series, honest degradation when the data can't carry them):
+  // SuperTrend = ATR trailing-stop trend filter (dir + the line + flip age);
+  // VPT = cumulative money-flow line with 5-bar slope + 20-bar divergence —
+  // the two indicators the terminal treats as CORE trend/flow confirmation
+  // for the auto-trade engine (met-engine edges + strategy screening).
+  supertrendDir: 1 | -1 | null // 1 = uptrend (line below price) · -1 = downtrend
+  supertrendLine: number | null // the active trailing-stop line value
+  supertrendFlipBars: number | null // bars since the last direction flip
+  vpt: number | null // last VPT value (Σ vol×pctChange, anchor = first bar)
+  vptSlopePct: number | null // 5-bar VPT change as % of |VPT| (±∞ clamped)
+  vptDiverge: 'bull' | 'bear' | null // price-vs-flow divergence read (20 bars)
 }
 
 export interface HigherTfContext {
@@ -235,6 +251,37 @@ function slopePct(xs: number[], n: number): number | null {
   return ((a - b) / b) * 100
 }
 
+/**
+ * v2.12.64 — VPT divergence over the last 20 bars (two 10-bar halves):
+ *  bull = price makes a LOWER low while VPT makes a HIGHER low (selling
+ *         exhausted — money flow already turned up)
+ *  bear = price makes a HIGHER high while VPT makes a LOWER high (buying
+ *         exhausted — the rally runs on fumes)
+ * null when either half can't form (short series / degenerate VPT).
+ */
+function vptDivergence(bars: Bar[], vpts: (number | null)[]): 'bull' | 'bear' | null {
+  const win = bars.slice(-20)
+  const v = vpts.slice(-20)
+  if (win.length < 20 || v.length < 20) return null
+  const half = (off: number, src: (number | null)[]) => src.slice(off, off + 10).filter((x): x is number => x != null)
+  const px1 = win.slice(0, 10)
+  const px2 = win.slice(10, 20)
+  const vp1 = half(0, v)
+  const vp2 = half(10, v)
+  if (px1.length === 0 || px2.length === 0 || vp1.length === 0 || vp2.length === 0) return null
+  const pLow1 = Math.min(...px1.map((b) => b.low))
+  const pLow2 = Math.min(...px2.map((b) => b.low))
+  const pHigh1 = Math.max(...px1.map((b) => b.high))
+  const pHigh2 = Math.max(...px2.map((b) => b.high))
+  const vLow1 = Math.min(...vp1)
+  const vLow2 = Math.min(...vp2)
+  const vHigh1 = Math.max(...vp1)
+  const vHigh2 = Math.max(...vp2)
+  if (pLow2 < pLow1 && vLow2 > vLow1) return 'bull'
+  if (pHigh2 > pHigh1 && vHigh2 < vHigh1) return 'bear'
+  return null
+}
+
 /** Average true range (simple average of the last n TRs) as % of price. */
 function atrPct(bars: Bar[], n = 14): number | null {
   if (bars.length < n + 1) return null
@@ -348,6 +395,26 @@ export function buildChartSnapshot(
     prevVolRatio: volAvg && volAvg > 0 && vols.length >= 2 ? vols[vols.length - 2] / volAvg : null,
     prevBarChangePct: closes.length >= 3 && closes[closes.length - 3] > 0 ? ((closes[closes.length - 2] - closes[closes.length - 3]) / closes[closes.length - 3]) * 100 : null,
     lastBarChangePct: closes.length >= 2 && closes[closes.length - 2] > 0 ? ((closes[closes.length - 1] - closes[closes.length - 2]) / closes[closes.length - 2]) * 100 : null,
+    // v2.12.64 — SuperTrend + VPT core reads on the FULL loaded series
+    ...(() => {
+      const st = supertrendSeries(bars as never, 10, 3)
+      const vp = vptSeries(bars as never)
+      const vLast = vp.length > 0 ? vp[vp.length - 1] : null
+      const v5 = vp[vp.length - 6]
+      const vNow = vp[vp.length - 1]
+      let vSlope: number | null = null
+      if (vNow != null && v5 != null && Math.abs(v5) > 0 && Number.isFinite(vNow) && Number.isFinite(v5)) {
+        vSlope = Math.max(-999, Math.min(999, ((vNow - v5) / Math.abs(v5)) * 100))
+      }
+      return {
+        supertrendDir: st.points.length > 0 ? st.points[st.points.length - 1]?.dir ?? null : null,
+        supertrendLine: st.points.length > 0 ? st.points[st.points.length - 1]?.value ?? null : null,
+        supertrendFlipBars: st.flipBars,
+        vpt: vLast,
+        vptSlopePct: vSlope,
+        vptDiverge: vptDivergence(bars, vp),
+      }
+    })(),
   }
 }
 
@@ -355,6 +422,12 @@ export function buildChartSnapshot(
 export function snapshotToText(s: ChartSnapshot): string {
   const n = (v: number | null, d = 2, suf = '') =>
     v == null || !Number.isFinite(v) ? 'n/a' : `${v.toFixed(d)}${suf}`
+  // compact magnitude for the cumulative VPT value (shares-of-movement units)
+  const fmtCompact = (v: number) =>
+    Math.abs(v) >= 1e9 ? `${(v / 1e9).toFixed(2)}B`
+    : Math.abs(v) >= 1e6 ? `${(v / 1e6).toFixed(2)}M`
+    : Math.abs(v) >= 1e3 ? `${(v / 1e3).toFixed(1)}K`
+    : v.toFixed(0)
   const lines = [
     `symbol: ${s.symbol} · timeframe: ${s.timeframe}`,
     `bars analysed: ${s.barCount} · live price: ${s.livePrice ?? n(s.lastClose)}`,
@@ -370,6 +443,9 @@ export function snapshotToText(s: ChartSnapshot): string {
     // v2.12.63 — EP4 MA pack + last-two-bar texture
     `MA pack: SMA10/20/50/200 ${n(s.sma10, 4)}/${n(s.sma20, 4)}/${n(s.sma50, 4)}/${n(s.sma200, 4)} · EMA20 ${n(s.ema20, 4)} · slope(5-bar) ${s.sma10SlopePct == null ? 'n/a' : `${n(s.sma10SlopePct)}%`}/${s.sma20SlopePct == null ? 'n/a' : `${n(s.sma20SlopePct)}%`}/${s.sma50SlopePct == null ? 'n/a' : `${n(s.sma50SlopePct)}%`}/${s.sma200SlopePct == null ? 'n/a' : `${n(s.sma200SlopePct)}%`}`,
     `last bars: bar[-1] ${s.lastBarChangePct == null ? 'n/a' : `${s.lastBarChangePct >= 0 ? '+' : ''}${n(s.lastBarChangePct)}%`} vol ${n(s.volRatio)}× · bar[-2] ${s.prevBarChangePct == null ? 'n/a' : `${s.prevBarChangePct >= 0 ? '+' : ''}${n(s.prevBarChangePct)}%`} vol ${n(s.prevVolRatio)}×`,
+    // v2.12.64 — SuperTrend + Volume Profit core reads
+    `SuperTrend(10,3): ${s.supertrendDir == null ? 'n/a' : `${s.supertrendDir === 1 ? 'UP — line below price (trailing support)' : 'DOWN — line above price (trailing resistance)'}`} · line ${n(s.supertrendLine, 4)}${s.supertrendFlipBars != null ? ` · flipped ${s.supertrendFlipBars} bar${s.supertrendFlipBars === 1 ? '' : 's'} ago` : ''}`,
+    `VPT (volume profit, money flow): value ${s.vpt == null ? 'n/a' : fmtCompact(s.vpt)} · 5-bar slope ${s.vptSlopePct == null ? 'n/a' : `${s.vptSlopePct >= 0 ? '+' : ''}${n(s.vptSlopePct)}%`}${s.vptDiverge != null ? ` · ${s.vptDiverge === 'bull' ? 'BULLISH divergence — price lower low, flow higher low (selling exhausted)' : 'BEARISH divergence — price higher high, flow lower high (buying exhausted)'}` : ''}`,
   ]
   if (s.htf) {
     lines.push(

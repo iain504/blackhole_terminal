@@ -3,6 +3,11 @@
 // All functions take an array of bars (chronological) and return arrays
 // ALIGNED with the input (null during the warm-up window), so points map
 // 1:1 onto chart series data ({ time, value }).
+//
+// v2.12.64 — SuperTrend (ATR trailing-stop trend filter) + Volume Profit
+// (VPT 量利線， cumulative volume×price-change money-flow line) join the
+// indicator list — and the same math feeds the AI auto-trade core snapshot
+// (ai-trade.ts) so the M.E.T. engine and the adjudicator see them too.
 
 export interface BarInput {
   time: number
@@ -25,10 +30,18 @@ export interface IndicatorSettings {
   bb: { enabled: boolean; period: number; mult: number }
   rsi: { enabled: boolean; period: number }
   macd: { enabled: boolean; fast: number; slow: number; signal: number }
+  // v2.12.64 — SuperTrend: ATR(period)×mult trailing stop flipped by the
+  // close crossing the band; the single most popular trend-follow filter.
+  supertrend: { enabled: boolean; period: number; mult: number }
+  // v2.12.64 — Volume Profit (VPT 量利線): cumulative Σ volume×(Δclose/prevClose)
+  // — price makes the move, VPT says whether volume backs it (money flow).
+  vpt: { enabled: boolean }
 }
 
 // VWAP defaults ON — the day-trading community's #1 intraday tool (trend
 // filter: long above / short below; dynamic support/resistance).
+// SuperTrend + VPT default OFF (opt-in — an existing layout never changes
+// shape just because a new indicator shipped).
 export const DEFAULT_INDICATORS: IndicatorSettings = {
   vwap: { enabled: true },
   sma: { enabled: true, period: 20 },
@@ -36,6 +49,8 @@ export const DEFAULT_INDICATORS: IndicatorSettings = {
   bb: { enabled: false, period: 20, mult: 2 },
   rsi: { enabled: false, period: 14 },
   macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
+  supertrend: { enabled: false, period: 10, mult: 3 },
+  vpt: { enabled: false },
 }
 
 const clampInt = (v: number, min: number, max: number) =>
@@ -71,6 +86,14 @@ export function normalizeIndicators(raw: unknown): IndicatorSettings {
       fast: clampInt(o.macd?.fast ?? d.macd.fast, 1, 200),
       slow: clampInt(o.macd?.slow ?? d.macd.slow, 2, 400),
       signal: clampInt(o.macd?.signal ?? d.macd.signal, 1, 200),
+    },
+    supertrend: {
+      enabled: Boolean(o.supertrend?.enabled ?? d.supertrend.enabled),
+      period: clampInt(o.supertrend?.period ?? d.supertrend.period, 2, 100),
+      mult: Math.min(10, Math.max(0.5, Number(o.supertrend?.mult ?? d.supertrend.mult) || d.supertrend.mult)),
+    },
+    vpt: {
+      enabled: Boolean(o.vpt?.enabled ?? d.vpt.enabled),
     },
   }
 }
@@ -262,6 +285,122 @@ export function computeAtr(bars: BarInput[], period = 14): number | null {
   return null
 }
 
+// --------------------------- v2.12.64 SuperTrend ----------------------------
+
+export interface SupertrendPoint {
+  /** 1 = uptrend (line rides BELOW price, acts as trailing support) ·
+   *  -1 = downtrend (line rides ABOVE price, acts as trailing resistance) */
+  dir: 1 | -1
+  value: number
+}
+
+export interface SupertrendSeries {
+  /** per-bar SuperTrend state — null during the warm-up window */
+  points: (SupertrendPoint | null)[]
+  /** bars since the LAST direction flip (0 = flipped this bar); null when
+   *  the series never flipped inside the loaded history */
+  flipBars: number | null
+}
+
+/**
+ * Classic SuperTrend (Pascal's / Olivier Seban's): bands at hl2 ± mult×ATR
+ * with trailing ratchets — the upper band only moves DOWN while the trend is
+ * down, the lower band only moves UP while the trend is up, and the close
+ * crossing the final band flips the direction. Wilder ATR (same seeding as
+ * atrSeries). First value at index `period` (needs `period` true ranges).
+ */
+export function supertrendSeries(bars: BarInput[], period = 10, mult = 3): SupertrendSeries {
+  const n = bars.length
+  const points: (SupertrendPoint | null)[] = new Array(n).fill(null)
+  if (period < 1 || n <= period) return { points, flipBars: null }
+  const atrs = atrSeries(bars, period)
+  let dir: 1 | -1 = 1
+  let finalUpper = 0
+  let finalLower = 0
+  let flipAt = -1
+  for (let i = period; i < n; i++) {
+    const atr = atrs[i]
+    if (atr == null) continue
+    const b = bars[i]
+    const hl2 = (b.high + b.low) / 2
+    const upper = hl2 + mult * atr
+    const lower = hl2 - mult * atr
+    if (finalUpper === 0) {
+      // seed: ratchets start wide open, direction from the close's side
+      finalUpper = upper
+      finalLower = lower
+      dir = b.close >= lower ? 1 : -1
+    } else {
+      finalUpper = dir === -1 ? Math.min(upper, finalUpper) : upper
+      finalLower = dir === 1 ? Math.max(lower, finalLower) : lower
+      const prevDir = dir
+      if (dir === 1 && b.close < finalLower) {
+        dir = -1
+        finalUpper = upper
+      } else if (dir === -1 && b.close > finalUpper) {
+        dir = 1
+        finalLower = lower
+      }
+      if (dir !== prevDir) flipAt = i
+    }
+    points[i] = { dir, value: dir === 1 ? finalLower : finalUpper }
+  }
+  return { points, flipBars: flipAt >= 0 ? n - 1 - flipAt : null }
+}
+
+export interface SupertrendPoints {
+  up: LinePoint[] // uptrend segments (support line below price)
+  down: LinePoint[] // downtrend segments (resistance line above price)
+  dir: 1 | -1 | null
+  line: number | null
+  flipBars: number | null
+}
+
+/** Chart-facing SuperTrend: the line split into green (up) / red (down)
+ *  segments — lightweight-charts LineSeries has no per-point color, so the
+ *  two directions are two series with gaps where the other side runs. */
+export function computeSupertrend(bars: BarInput[], period = 10, mult = 3): SupertrendPoints {
+  const { points, flipBars } = supertrendSeries(bars, period, mult)
+  const up: LinePoint[] = []
+  const down: LinePoint[] = []
+  for (let i = 0; i < bars.length; i++) {
+    const p = points[i]
+    if (p == null) continue
+    const pt = { time: bars[i].time, value: p.value }
+    if (p.dir === 1) up.push(pt)
+    else down.push(pt)
+  }
+  const last = points.length > 0 ? points[points.length - 1] : null
+  return { up, down, dir: last?.dir ?? null, line: last?.value ?? null, flipBars }
+}
+
+// ------------------------- v2.12.64 Volume Profit ---------------------------
+
+/**
+ * Volume Profit (VPT 量利線) — cumulative money-flow line:
+ *   VPT[i] = VPT[i-1] + volume[i] × (close[i] − close[i-1]) / close[i-1]
+ * Rising VPT while price rises = volume backs the move; a divergence (price
+ * new extreme, VPT not confirming) = the move runs on fumes. Aligned with
+ * the input (null at index 0 — no previous close to change from).
+ */
+export function vptSeries(bars: BarInput[]): (number | null)[] {
+  const out: (number | null)[] = new Array(bars.length).fill(null)
+  let acc = 0
+  for (let i = 1; i < bars.length; i++) {
+    const prev = bars[i - 1].close
+    if (!(prev > 0) || !Number.isFinite(prev)) { out[i] = out[i - 1] ?? 0; continue }
+    const v = Number.isFinite(bars[i].volume) ? bars[i].volume : 0
+    acc += v * ((bars[i].close - prev) / prev)
+    out[i] = acc
+  }
+  return out
+}
+
+/** VPT oscillator points for the bottom strip. */
+export function computeVpt(bars: BarInput[]): LinePoint[] {
+  return zip(bars, vptSeries(bars))
+}
+
 // --------------------------- chart-facing helpers ---------------------------
 
 const zip = (bars: BarInput[], vals: (number | null)[]): LinePoint[] => {
@@ -280,6 +419,9 @@ export interface OverlaySeries {
   bbUpper?: LinePoint[]
   bbMid?: LinePoint[]
   bbLower?: LinePoint[]
+  // v2.12.64 — SuperTrend split into direction-colored segments
+  stUp?: LinePoint[]
+  stDown?: LinePoint[]
 }
 
 /**
@@ -309,7 +451,7 @@ export function computeVwap(bars: BarInput[]): LinePoint[] {
   return out
 }
 
-/** Price-chart overlay indicators (SMA / EMA / Bollinger). */
+/** Price-chart overlay indicators (SMA / EMA / Bollinger / SuperTrend). */
 export function computeOverlays(bars: BarInput[], s: IndicatorSettings): OverlaySeries {
   const closes = bars.map((b) => b.close)
   const out: OverlaySeries = {}
@@ -321,6 +463,11 @@ export function computeOverlays(bars: BarInput[], s: IndicatorSettings): Overlay
     out.bbUpper = zip(bars, bb.upper)
     out.bbMid = zip(bars, bb.mid)
     out.bbLower = zip(bars, bb.lower)
+  }
+  if (s.supertrend.enabled) {
+    const st = computeSupertrend(bars, s.supertrend.period, s.supertrend.mult)
+    out.stUp = st.up
+    out.stDown = st.down
   }
   return out
 }
@@ -353,21 +500,26 @@ export function computeMacd(bars: BarInput[], fast: number, slow: number, signal
  * Bottom-strip layout for the oscillator panes (lightweight-charts v4 has no
  * real multi-pane support — oscillators are separate price scales squeezed
  * into stacked strips at the bottom of the pane). Stacked top→bottom:
- * price · volume · RSI · MACD.
+ * price · volume · RSI · MACD · VPT (v2.12.64).
  */
 export interface StripMargins {
   price: { top: number; bottom: number }
   vol: { top: number; bottom: number }
   rsi?: { top: number; bottom: number }
   macd?: { top: number; bottom: number }
+  vpt?: { top: number; bottom: number }
 }
 
 const VOL_H = 0.18
 const OSC_H = 0.2
 
-export function stripMargins(hasRsi: boolean, hasMacd: boolean): StripMargins {
+export function stripMargins(hasRsi: boolean, hasMacd: boolean, hasVpt = false): StripMargins {
   let used = 0
   const out: StripMargins = { price: { top: 0.1, bottom: 0 }, vol: { top: 0, bottom: 0 } }
+  if (hasVpt) {
+    out.vpt = { top: 1 - used - OSC_H, bottom: used }
+    used += OSC_H
+  }
   if (hasMacd) {
     out.macd = { top: 1 - used - OSC_H, bottom: used }
     used += OSC_H
@@ -390,5 +542,7 @@ export function indicatorsActive(s: IndicatorSettings): number {
   if (s.bb.enabled) n++
   if (s.rsi.enabled) n++
   if (s.macd.enabled) n++
+  if (s.supertrend.enabled) n++
+  if (s.vpt.enabled) n++
   return n
 }

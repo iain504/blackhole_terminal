@@ -17,7 +17,7 @@ import { sessionOf } from '@/lib/sessions'
 import { useShallow } from 'zustand/react/shallow'
 import { TIMEFRAMES, fmtPrice, isCryptoSymbol, Bar, Timeframe } from '@/lib/market-types'
 import {
-  computeOverlays, computeRsi, computeMacd, stripMargins, indicatorsActive,
+  computeOverlays, computeRsi, computeMacd, computeVpt, stripMargins, indicatorsActive,
   loadIndicators, saveIndicators, normalizeIndicators, DEFAULT_INDICATORS,
   type IndicatorSettings, type LinePoint,
 } from '@/lib/indicators'
@@ -155,11 +155,12 @@ const fmtVolCompact = (v: number) =>
 /** Sign-prefixed value for MACD axis chips / strip titles. */
 const fmtSigned = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`
 
-/** Value label per pane: volume compact / RSI 2dp / MACD signed / price. */
+/** Value label per pane: volume compact / RSI 2dp / MACD signed / VPT compact / price. */
 const fmtPaneValue = (pane: DrawingPane | undefined, v: number) =>
   pane === 'vol' ? fmtVolCompact(v)
   : pane === 'rsi' ? v.toFixed(2)
   : pane === 'macd' ? fmtSigned(v)
+  : pane === 'vpt' ? fmtVolCompact(v)
   : fmtPrice(v)
 
   /** lightweight-charts series for every ENABLED indicator (slots optional). */
@@ -173,10 +174,13 @@ interface IndSeriesBundle {
   bbU?: ISeriesApi<'Line'>
   bbM?: ISeriesApi<'Line'>
   bbL?: ISeriesApi<'Line'>
+  stUp?: ISeriesApi<'Line'>
+  stDn?: ISeriesApi<'Line'>
   rsi?: ISeriesApi<'Line'>
   macdLine?: ISeriesApi<'Line'>
   macdSig?: ISeriesApi<'Line'>
   macdHist?: ISeriesApi<'Histogram'>
+  vpt?: ISeriesApi<'Line'>
 }
 
 /** Tiny numeric field for indicator params — commits on blur/Enter. Remounts
@@ -260,10 +264,11 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     vol: { top: number; bottom: number }
     rsi?: { top: number; bottom: number }
     macd?: { top: number; bottom: number }
+    vpt?: { top: number; bottom: number }
   } | null>(null)
-  // crosshair snapshot for the strip axis chips (RSI/MACD/vol value that
+  // crosshair snapshot for the strip axis chips (RSI/MACD/VPT/vol value that
   // follows the cursor while it is inside a strip); null when not hovering
-  const crossInfoRef = useRef<{ y: number; vol: number | null; rsi: number | null; macd: number | null } | null>(null)
+  const crossInfoRef = useRef<{ y: number; vol: number | null; rsi: number | null; macd: number | null; vpt: number | null } | null>(null)
   const barsRef = useRef<Bar[]>([])
   const hoverRef = useRef<string | null>(null)
   const feedStateRef = useRef('')
@@ -513,6 +518,8 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     put(b.bbU, ov.bbUpper, 'bbU')
     put(b.bbM, ov.bbMid, 'bbM')
     put(b.bbL, ov.bbLower, 'bbL')
+    put(b.stUp, ov.stUp, 'stUp')
+    put(b.stDn, ov.stDown, 'stDn')
     if (b.rsi) put(b.rsi, computeRsi(bars, s.rsi.period), 'rsi')
     if (b.macdHist) {
       const m = computeMacd(bars, s.macd.fast, s.macd.slow, s.macd.signal)
@@ -521,6 +528,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
       b.macdHist.setData(m.hist.map((h) => ({ time: h.time as UTCTimestamp, value: h.value, color: h.rising ? MACD_HIST_UP : MACD_HIST_DOWN })))
       b.lastPts['hist'] = m.hist.length > 0 ? m.hist[m.hist.length - 1].value : null
     }
+    if (b.vpt) put(b.vpt, computeVpt(bars), 'vpt')
   }, [])
 
   // Update ONLY the last point of each enabled indicator after a live tick or
@@ -546,6 +554,8 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     updLine(b.bbU, ov.bbUpper, 'bbU')
     updLine(b.bbM, ov.bbMid, 'bbM')
     updLine(b.bbL, ov.bbLower, 'bbL')
+    updLine(b.stUp, ov.stUp, 'stUp')
+    updLine(b.stDn, ov.stDown, 'stDn')
     if (b.rsi) updLine(b.rsi, computeRsi(bars, s.rsi.period), 'rsi')
     if (b.macdHist) {
       const m = computeMacd(bars, s.macd.fast, s.macd.slow, s.macd.signal)
@@ -559,6 +569,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         }
       }
     }
+    if (b.vpt) updLine(b.vpt, computeVpt(bars), 'vpt')
   }, [])
 
   // ---------- coordinate helpers ----------
@@ -651,6 +662,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     if (pane === 'vol') return volSeriesRef.current
     if (pane === 'rsi') return indSeriesRef.current?.rsi ?? null
     if (pane === 'macd') return indSeriesRef.current?.macdLine ?? null
+    if (pane === 'vpt') return indSeriesRef.current?.vpt ?? null
     return seriesRef.current
   }, [])
 
@@ -668,7 +680,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     try { const v = s.coordinateToPrice(y); return v == null ? null : Number(v) } catch { return null }
   }, [paneSeries])
 
-  /** which pane (price / vol / rsi / macd strip) a container-y coordinate is in. */
+  /** which pane (price / vol / rsi / macd / vpt strip) a container-y coordinate is in. */
   const paneAt = useCallback((y: number): DrawingPane => {
     const strips = indStripsRef.current
     const chart = chartRef.current
@@ -676,8 +688,10 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     let paneH = 0
     try { paneH = chart.paneSize().height } catch { return 'price' }
     if (!(paneH > 0)) return 'price'
-    const rsiTop = strips.rsi ? strips.rsi.top * paneH : Infinity
+    const vptTop = strips.vpt ? strips.vpt.top * paneH : Infinity
     const macdTop = strips.macd ? strips.macd.top * paneH : Infinity
+    const rsiTop = strips.rsi ? strips.rsi.top * paneH : Infinity
+    if (y >= vptTop) return 'vpt'
     if (y >= macdTop) return 'macd'
     if (y >= rsiTop) return 'rsi'
     if (y >= strips.vol.top * paneH) return 'vol'
@@ -830,7 +844,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         ctx.save()
         ctx.strokeStyle = 'rgba(63,63,70,0.5)'
         ctx.lineWidth = 1
-        for (const f of [strips.vol.top, strips.rsi?.top, strips.macd?.top]) {
+        for (const f of [strips.vol.top, strips.rsi?.top, strips.macd?.top, strips.vpt?.top]) {
           if (f == null || f <= 0.02 || f >= 1) continue
           const y = Math.round(f * paneH) + 0.5
           ctx.beginPath()
@@ -879,6 +893,12 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             stripValue(xm, strips.macd.top, txt, color)
             xm += ctx.measureText(txt).width + 6
           }
+        }
+        // v2.12.64 — VPT strip title + last value (量利線)
+        if (strips.vpt && ibS) {
+          const xv = stripLabel(strips.vpt.top, 'VPT', '#fb923c')
+          const vv = ibS.lastPts.vpt
+          if (vv != null && Number.isFinite(vv)) stripValue(xv, strips.vpt.top, fmtVolCompact(vv), '#fdba74')
         }
 
         // ---- right axis inside the strips ----
@@ -958,6 +978,20 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             } else if (lastMacd != null && Number.isFinite(lastMacd)) {
               const ly = pxOf(ibS.macdLine, lastMacd)
               if (ly != null) chips.push({ y: ly, txt: fmtSigned(lastMacd), color: '#fbbf24', topPx: mb.a, botPx: mb.b })
+            }
+            if (zy != null && !chips.some((c) => Math.abs(c.y - zy) < 10)) axisLabel(zy, '0', '#71717a')
+          }
+          // v2.12.64 — vpt strip: zero-line label + value chip (money-flow balance)
+          if (strips.vpt && ibS?.vpt) {
+            const pb = stripBox(strips.vpt)
+            const zy = pxOf(ibS.vpt, 0)
+            const lastVpt = ibS.lastPts.vpt
+            if (crossY != null && crossY >= pb.a && crossY <= pb.b && ci && ci.vpt != null && Number.isFinite(ci.vpt)) {
+              const vy = pxOf(ibS.vpt, ci.vpt) ?? crossY
+              chips.push({ y: vy, txt: fmtVolCompact(ci.vpt), color: '#fb923c', topPx: pb.a, botPx: pb.b })
+            } else if (lastVpt != null && Number.isFinite(lastVpt)) {
+              const ly = pxOf(ibS.vpt, lastVpt)
+              if (ly != null) chips.push({ y: ly, txt: fmtVolCompact(lastVpt), color: '#fb923c', topPx: pb.a, botPx: pb.b })
             }
             if (zy != null && !chips.some((c) => Math.abs(c.y - zy) < 10)) axisLabel(zy, '0', '#71717a')
           }
@@ -1511,12 +1545,14 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     const volTop = strips.vol.top * paneH
     const rsiTop = strips.rsi ? strips.rsi.top * paneH : Infinity
     const macdTop = strips.macd ? strips.macd.top * paneH : Infinity
-    const nextTop = Math.min(rsiTop, macdTop)
+    const vptTop = strips.vpt ? strips.vpt.top * paneH : Infinity
+    const nextTop = Math.min(rsiTop, macdTop, vptTop)
     switch (pane) {
       case 'price': return { top: 0, bottom: volTop }
       case 'vol': return { top: volTop, bottom: Number.isFinite(nextTop) ? nextTop : paneH }
-      case 'rsi': return { top: rsiTop, bottom: Number.isFinite(macdTop) ? macdTop : paneH }
-      case 'macd': return { top: macdTop, bottom: paneH }
+      case 'rsi': return { top: rsiTop, bottom: Number.isFinite(macdTop) ? macdTop : Number.isFinite(vptTop) ? vptTop : paneH }
+      case 'macd': return { top: macdTop, bottom: Number.isFinite(vptTop) ? vptTop : paneH }
+      case 'vpt': return { top: vptTop, bottom: paneH }
     }
   }
 
@@ -2144,6 +2180,9 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
   // using this chart's indicator settings + timeframe
   const addAlertAtPrice = useCallback(async (price: number, pane?: DrawingPane) => {
     const ib = indSeriesRef.current
+    // VPT strip has no alarm kind (alerts support price/RSI/MACD/trend) — a
+    // click there would otherwise create a PRICE alert at the VPT value
+    if (pane === 'vpt') return
     if (pane === 'rsi' || pane === 'macd') {
       const period = ib?.settings.rsi.period ?? 14
       if (pane === 'rsi') {
@@ -3288,6 +3327,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             vol: volBar?.value != null ? volBar.value : null,
             rsi: rvC(ibC.rsi),
             macd: rvC(ibC.macdLine),
+            vpt: rvC(ibC.vpt),
           }
         } else {
           crossInfoRef.current = null
@@ -3324,10 +3364,13 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             if (ib.sma) push('#f59e0b', `SMA${st.sma.period}`, rv(ib.sma))
             if (ib.ema) push('#a78bfa', `EMA${st.ema.period}`, rv(ib.ema))
             if (ib.bbU) push('#e879f9', `BB${st.bb.period},${st.bb.mult}`, rv(ib.bbM))
+            if (ib.stUp) push('#22c55e', 'ST▲', rv(ib.stUp))
+            if (ib.stDn) push('#ef4444', 'ST▼', rv(ib.stDn))
             if (ib.rsi) push('#f472b6', `RSI${st.rsi.period}`, rv(ib.rsi))
             if (ib.macdLine) push('#f59e0b', 'MACD', rv(ib.macdLine))
             if (ib.macdSig) push('#a78bfa', 'sig', rv(ib.macdSig))
             if (ib.macdHist) push('#a1a1aa', 'hist', rv(ib.macdHist))
+            if (ib.vpt) push('#fb923c', 'VPT', rv(ib.vpt))
             indHtml = parts.length > 0 ? `<div class="mt-0.5 flex flex-wrap gap-x-2">${parts.join('')}</div>` : ''
           }
           leg.innerHTML =
@@ -4001,7 +4044,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
   // fast/slow/signal) changes neither → the series objects survive; the
   // refill effect after this one refreshes b.settings and recomputes their
   // data in place.
-  const indSetSig = `${ind.vwap.enabled ? 1 : 0}|${ind.sma.enabled ? 1 : 0}|${ind.ema.enabled ? 1 : 0}|${ind.bb.enabled ? 1 : 0}|${ind.rsi.enabled ? 1 : 0}|${ind.macd.enabled ? 1 : 0}`
+  const indSetSig = `${ind.vwap.enabled ? 1 : 0}|${ind.sma.enabled ? 1 : 0}|${ind.ema.enabled ? 1 : 0}|${ind.bb.enabled ? 1 : 0}|${ind.rsi.enabled ? 1 : 0}|${ind.macd.enabled ? 1 : 0}|${ind.supertrend.enabled ? 1 : 0}|${ind.vpt.enabled ? 1 : 0}`
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
@@ -4010,7 +4053,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     const destroyBundle = (b: IndSeriesBundle | null) => {
       indSeriesRef.current = null
       if (!b) return
-      for (const ser of [b.vwap, b.sma, b.ema, b.bbU, b.bbM, b.bbL, b.rsi, b.macdLine, b.macdSig, b.macdHist]) {
+      for (const ser of [b.vwap, b.sma, b.ema, b.bbU, b.bbM, b.bbL, b.stUp, b.stDn, b.rsi, b.macdLine, b.macdSig, b.macdHist, b.vpt]) {
         if (!ser) continue
         try { chart.removeSeries(ser) } catch { /* chart already disposed */ }
       }
@@ -4034,6 +4077,12 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         bundle.bbM = chart.addLineSeries({ color: 'rgba(232,121,249,0.55)', lineWidth: 1, lineStyle: LineStyle.Dashed, ...overlayOpts })
         bundle.bbL = chart.addLineSeries({ color: 'rgba(232,121,249,0.8)', lineWidth: 1, ...overlayOpts })
       }
+      // v2.12.64 — SuperTrend: the trailing-stop line, split into direction
+      // segments (green under price while long · red over price while short)
+      if (s.supertrend.enabled) {
+        bundle.stUp = chart.addLineSeries({ color: '#22c55e', lineWidth: 2, ...overlayOpts })
+        bundle.stDn = chart.addLineSeries({ color: '#ef4444', lineWidth: 2, ...overlayOpts })
+      }
       if (s.rsi.enabled) {
         bundle.rsi = chart.addLineSeries({
           priceScaleId: 'rsi', color: '#f472b6', lineWidth: 1, ...overlayOpts, crosshairMarkerVisible: true,
@@ -4048,14 +4097,20 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         bundle.macdSig = chart.addLineSeries({ priceScaleId: 'macd', color: '#a78bfa', lineWidth: 1, ...overlayOpts, crosshairMarkerVisible: true })
         bundle.macdLine.createPriceLine({ price: 0, color: 'rgba(113,113,122,0.55)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' })
       }
+      // v2.12.64 — Volume Profit (VPT) strip: cumulative money-flow line on
+      // its own hidden scale, squeezed below MACD (price · vol · RSI · MACD · VPT)
+      if (s.vpt.enabled) {
+        bundle.vpt = chart.addLineSeries({ priceScaleId: 'vpt', color: '#fb923c', lineWidth: 1, ...overlayOpts, crosshairMarkerVisible: true })
+      }
       // squeeze price/volume upward when oscillator strips are enabled
-      if (s.rsi.enabled || s.macd.enabled) {
-        const m = stripMargins(s.rsi.enabled, s.macd.enabled)
+      if (s.rsi.enabled || s.macd.enabled || s.vpt.enabled) {
+        const m = stripMargins(s.rsi.enabled, s.macd.enabled, s.vpt.enabled)
         chart.priceScale('right').applyOptions({ scaleMargins: m.price })
         chart.priceScale('vol').applyOptions({ scaleMargins: m.vol })
         if (m.rsi) chart.priceScale('rsi').applyOptions({ scaleMargins: m.rsi })
         if (m.macd) chart.priceScale('macd').applyOptions({ scaleMargins: m.macd })
-        indStripsRef.current = { price: m.price, vol: m.vol, rsi: m.rsi, macd: m.macd }
+        if (m.vpt) chart.priceScale('vpt').applyOptions({ scaleMargins: m.vpt })
+        indStripsRef.current = { price: m.price, vol: m.vol, rsi: m.rsi, macd: m.macd, vpt: m.vpt }
       } else {
         indStripsRef.current = { price: { top: 0.1, bottom: 0.24 }, vol: { top: 0.82, bottom: 0 } }
       }
@@ -4510,6 +4565,22 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
                   </label>
                 </div>
               </div>
+              <div className="rounded-md px-1.5 py-1.5 transition-colors hover:bg-zinc-900/70">
+                <div className="flex items-center gap-2">
+                  <Switch checked={ind.supertrend.enabled} onCheckedChange={(v) => setInd((p) => ({ ...p, supertrend: { ...p.supertrend, enabled: v } }))} aria-label="Toggle SuperTrend" />
+                  <span className="font-medium text-emerald-400">SuperTrend</span>
+                </div>
+                <div className="mt-1 flex items-center justify-end gap-3 text-zinc-500">
+                  <label className="flex items-center gap-1.5">
+                    length
+                    <NumField label="SuperTrend ATR length" value={ind.supertrend.period} min={2} max={100} onCommit={(v) => setInd((p) => ({ ...p, supertrend: { ...p.supertrend, period: v } }))} />
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    mult
+                    <NumField label="SuperTrend ATR multiplier" value={ind.supertrend.mult} min={0.5} max={10} step={0.5} onCommit={(v) => setInd((p) => ({ ...p, supertrend: { ...p.supertrend, mult: v } }))} />
+                  </label>
+                </div>
+              </div>
               <div className="px-1.5 pb-1 pt-1.5 text-[9px] font-semibold uppercase tracking-widest text-zinc-600">Oscillators</div>
               <div className="rounded-md px-1.5 py-1.5 transition-colors hover:bg-zinc-900/70">
                 <div className="flex items-center justify-between gap-2">
@@ -4542,6 +4613,16 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
                     <NumField label="MACD signal" value={ind.macd.signal} min={1} max={200} onCommit={(v) => setInd((p) => ({ ...p, macd: { ...p.macd, signal: v } }))} />
                   </label>
                 </div>
+              </div>
+              <div className="rounded-md px-1.5 py-1.5 transition-colors hover:bg-zinc-900/70">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Switch checked={ind.vpt.enabled} onCheckedChange={(v) => setInd((p) => ({ ...p, vpt: { enabled: v } }))} aria-label="Toggle Volume Profit" />
+                    <span className="font-medium text-orange-400">Volume Profit</span>
+                  </div>
+                  <span className="text-[10px] text-zinc-600">VPT · 量利線</span>
+                </div>
+                <div className="px-0.5 pt-0.5 text-[9px] leading-3 text-zinc-600">cumulative money flow — price moves, VPT says whether volume backs it</div>
               </div>
               <div className="mt-1 border-t border-zinc-800/80 px-1.5 pt-1.5 text-[10px] leading-4 text-zinc-600">
                 Saved automatically · applies to every chart
@@ -5010,6 +5091,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             : editValue.type === 'drawing' && editValue.pane === 'rsi' ? 'Set RSI level (0-100)'
             : editValue.type === 'drawing' && editValue.pane === 'vol' ? 'Set volume level'
             : editValue.type === 'drawing' && editValue.pane === 'macd' ? 'Set MACD level'
+            : editValue.type === 'drawing' && editValue.pane === 'vpt' ? 'Set VPT level'
             : undefined
           }
           onCancel={() => setEditValue(null)}
@@ -5244,6 +5326,8 @@ function ContextMenu({
     const alertPoint = d.kind === 'hline' ? d.points[0] : d.points[d.points.length - 1]
     const alertPane = alertPoint?.pane ?? 'price'
     const alertValue = alertPoint?.price ?? 0
+    // vpt strip has no alarm kind — the alert item is hidden there (same as vol)
+    const alertPaneSupported = alertPane !== 'vol' && alertPane !== 'vpt'
     // price-pane trend lines alert on the LINE itself (dynamic level that
     // follows the drawing) instead of a static endpoint price
     const isPriceTrend = d.kind === 'trend' && alertPane === 'price'
@@ -5268,7 +5352,7 @@ function ContextMenu({
           {KIND_LABEL[d.kind]}{srTag}
           {d.kind === 'hline' && alertPane !== 'price' ? ` · ${alertPane.toUpperCase()} ${fmtPaneValue(alertPane, alertValue)}` : ''}
         </div>
-        {d.kind !== 'vline' && d.kind !== 'text' && alertPane !== 'vol' && !isPriceTrend && (
+        {d.kind !== 'vline' && d.kind !== 'text' && alertPaneSupported && !isPriceTrend && (
           <MenuItem
             label={
               <span className="flex items-center gap-1.5">

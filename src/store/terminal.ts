@@ -74,11 +74,12 @@ export function layoutPaneCount(id: GridLayoutId): number {
 export type PanelId = 'watchlist' | 'quote' | 'news' | 'sentiment'
 
 /** Which y-scale a drawing point lives in: the main price scale or one of
- *  the indicator strips (volume / RSI / MACD). 'price' = main scale.
+ *  the indicator strips (volume / RSI / MACD / VPT). 'price' = main scale.
  *  A point drawn inside the VOL strip stores a VOLUME value, inside RSI an
- *  RSI level (0-100), inside MACD a MACD-line value — so lines stay glued to
- *  the pane they were drawn on (TradingView-style per-pane coordinates). */
-export type DrawingPane = 'price' | 'vol' | 'rsi' | 'macd'
+ *  RSI level (0-100), inside MACD a MACD-line value, inside VPT a VPT value —
+ *  so lines stay glued to the pane they were drawn on (TradingView-style
+ *  per-pane coordinates). */
+export type DrawingPane = 'price' | 'vol' | 'rsi' | 'macd' | 'vpt'
 
 export interface DrawingPoint {
   time: number | null

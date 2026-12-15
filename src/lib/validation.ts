@@ -94,7 +94,7 @@ export const drawingPointSchema = z.object({
   time: z.number().nullable().optional(),
   price: z.number().finite(),
   // scale the point belongs to (terminal.ts DrawingPane)
-  pane: z.enum(['price', 'vol', 'rsi', 'macd']).optional(),
+  pane: z.enum(['price', 'vol', 'rsi', 'macd', 'vpt']).optional(),
 })
 
 const drawingMetaValue = boundedScalar

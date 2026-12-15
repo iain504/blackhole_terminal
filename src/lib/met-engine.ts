@@ -80,6 +80,10 @@ export interface MetContext {
   layers: { long: MetaLayer2 | null; short: MetaLayer2 | null }
   /** v2.12.63 — EP4: 賣出策略 playbook per side (Ch.7-9) */
   exit: { long: ExitPlaybook; short: ExitPlaybook }
+  /** v2.12.64 — SuperTrend read (dir + line + flip age) — core trend filter */
+  st: SuperTrendRead
+  /** v2.12.64 — Volume Profit (VPT 量利線) read: slope + divergence — core flow read */
+  vp: VptRead
 }
 
 const fmtPx = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(3) : n.toFixed(4))
@@ -104,6 +108,9 @@ export function metVerdict(s: ChartSnapshot): MetContext {
   // consume the MA gate + pullback texture directly)
   const metMa = maConfluence(s, tm)
   const metPullback = pullbackQuality(s, tm)
+  // v2.12.64 — the two new core indicator reads (SuperTrend + 量利線)
+  const metSt = supertrendRead(s)
+  const metVp = vptRead(s)
   const px = s.lastClose
   const longEdges: MetEdge[] = []
   const shortEdges: MetEdge[] = []
@@ -191,6 +198,26 @@ export function metVerdict(s: ChartSnapshot): MetContext {
   if (metPullback.side === 'long') longEdges.push({ cat: '量能', desc: '高量陽線後低量回調', w: 1 })
   else if (metPullback.side === 'short') shortEdges.push({ cat: '量能', desc: '低量反彈入阻力（沽點）', w: 1 })
 
+  // --- v2.12.64 — SuperTrend + 量利線 edges (the two new core indicators) ---
+  // SuperTrend rides the 趨勢 category: direction = one edge (w1); a FRESH
+  // flip (≤3 bars) into the same side is trigger-grade (w2 — the flip IS the
+  // trend confirming itself, the course's follow-through bar).
+  if (metSt.dir === 1) {
+    longEdges.push({ cat: '趨勢', desc: 'SuperTrend 多頭', w: 1 })
+    if (metSt.flipBars != null && metSt.flipBars <= 3) longEdges.push({ cat: '趨勢', desc: `SuperTrend 翻多（${metSt.flipBars} 根前）`, w: 2 })
+  } else if (metSt.dir === -1) {
+    shortEdges.push({ cat: '趨勢', desc: 'SuperTrend 空頭', w: 1 })
+    if (metSt.flipBars != null && metSt.flipBars <= 3) shortEdges.push({ cat: '趨勢', desc: `SuperTrend 翻空（${metSt.flipBars} 根前）`, w: 2 })
+  }
+  // Volume Profit rides the 量能 category: flow backs the move (≥±2%) = one
+  // edge; a divergence is the flow WARNING the price hasn't shown yet (w2).
+  if (metVp.slopePct != null) {
+    if (metVp.slopePct >= 2) longEdges.push({ cat: '量能', desc: '量利線上行（資金流入）', w: 1 })
+    else if (metVp.slopePct <= -2) shortEdges.push({ cat: '量能', desc: '量利線下行（資金流出）', w: 1 })
+  }
+  if (metVp.diverge === 'bull') longEdges.push({ cat: '量能', desc: '量利底背馳（跌勢衰竭）', w: 2 })
+  else if (metVp.diverge === 'bear') shortEdges.push({ cat: '量能', desc: '量利頂背馳（升勢衰竭）', w: 2 })
+
   const longW = longEdges.reduce((a, e) => a + e.w, 0)
   const shortW = shortEdges.reduce((a, e) => a + e.w, 0)
   const { leader, dominance } = summarize(longEdges, shortEdges, longW, shortW, false, tm)
@@ -218,13 +245,59 @@ export function metVerdict(s: ChartSnapshot): MetContext {
     : null
 
   const sum3 = summarize(longEdges, shortEdges, longW, shortW, meta, tm)
-  return { longEdges, shortEdges, longW, shortW, leader: sum3.leader, dominance: sum3.dominance, meta, zone, summary: sum3.summary, tm, zones, shakeout, setup, ma: metMa, pullback: metPullback, layers, exit }
+  return { longEdges, shortEdges, longW, shortW, leader: sum3.leader, dominance: sum3.dominance, meta, zone, summary: sum3.summary, tm, zones, shakeout, setup, ma: metMa, pullback: metPullback, layers, exit, st: metSt, vp: metVp }
 }
 
 /** zone line for the prompt/log — null when no M.E.T.A. zone */
 export function metZoneText(m: MetContext): string | null {
   if (!m.zone) return null
   return `M.E.T.A. 匯聚區 ${fmtPx(m.zone.lo)}–${fmtPx(m.zone.hi)}（${m.zone.basis}）`
+}
+
+// ---- v2.12.64 — SuperTrend + Volume Profit (the auto-trade core additions) --
+
+export interface SuperTrendRead {
+  dir: 1 | -1 | null
+  line: number | null
+  /** bars since the last flip (0 = this bar) — a flip ≤3 bars old is a FRESH
+   *  trigger-grade confirmation, not just background trend */
+  flipBars: number | null
+  /** 「ST 多頭 · 2 根前翻多 · 線 172.3」 — '' when the data can't carry it */
+  text: string
+}
+
+export interface VptRead {
+  slopePct: number | null
+  diverge: 'bull' | 'bear' | null
+  /** 「量利 +3.2%（資金流入）· 底背馳」 — '' when the data can't carry it */
+  text: string
+}
+
+/** SuperTrend read from the snapshot's core fields (ai-trade.ts computes the
+ *  ATR trailing stop on the FULL loaded series). A fresh flip (≤3 bars) is
+ *  quoted — Ch.11's follow-through read: the first bars after a flip are
+ *  where the trend pays the patient trader. */
+export function supertrendRead(s: ChartSnapshot): SuperTrendRead {
+  const dir = s.supertrendDir
+  if (dir == null) return { dir: null, line: null, flipBars: null, text: '' }
+  const fresh = s.supertrendFlipBars != null && s.supertrendFlipBars <= 3
+  const bits = [dir === 1 ? 'ST 多頭（價站線上）' : 'ST 空頭（價站線下）']
+  if (fresh) bits.push(`${s.supertrendFlipBars} 根前翻${dir === 1 ? '多' : '空'}`)
+  if (s.supertrendLine != null) bits.push(`線 ${fmtPx(s.supertrendLine)}`)
+  return { dir, line: s.supertrendLine ?? null, flipBars: s.supertrendFlipBars ?? null, text: bits.join(' · ') }
+}
+
+/** Volume Profit read — slope + divergence (量利線). ≥2%/bar-window flow
+ *  with the move = money backs it (Ch.14: 成交量是動能的燃料); divergence =
+ *  the move runs on fumes (bear) or selling is exhausted (bull). */
+export function vptRead(s: ChartSnapshot): VptRead {
+  const bits: string[] = []
+  if (s.vptSlopePct != null && Number.isFinite(s.vptSlopePct)) {
+    bits.push(`量利 ${s.vptSlopePct >= 0 ? '+' : ''}${s.vptSlopePct.toFixed(1)}%${s.vptSlopePct >= 2 ? '（資金流入）' : s.vptSlopePct <= -2 ? '（資金流出）' : ''}`)
+  }
+  if (s.vptDiverge === 'bull') bits.push('底背馳（跌勢衰竭）')
+  else if (s.vptDiverge === 'bear') bits.push('頂背馳（升勢衰竭）')
+  return { slopePct: s.vptSlopePct ?? null, diverge: s.vptDiverge ?? null, text: bits.join(' · ') }
 }
 
 // ---- v2.12.62 — Edge 1: Momentum & Trend (Ch.10-17 強勢 vs 一般趨勢) --------
@@ -301,6 +374,17 @@ export function trendMomentum(s: ChartSnapshot): TrendMomentum {
   if (s.htf) {
     if (s.htf.changePct >= 2 || (s.htf.sma20 != null && s.htf.sma50 != null && s.htf.sma20 > s.htf.sma50)) bump('up', 10, `高週期同向（${s.htf.label} ${s.htf.changePct >= 0 ? '+' : ''}${s.htf.changePct.toFixed(1)}%）`)
     else if (s.htf.changePct <= -2 || (s.htf.sma20 != null && s.htf.sma50 != null && s.htf.sma20 < s.htf.sma50)) bump('dn', 10, `高週期同向（${s.htf.label} ${s.htf.changePct.toFixed(1)}%）`)
+  }
+  // v2.12.64 — SuperTrend joins the trend anatomy (core indicator): direction
+  // aligned = +10 · a FRESH flip (≤3 bars) adds +6 (follow-through trigger)
+  if (s.supertrendDir != null) {
+    if (s.supertrendDir === 1) {
+      bump('up', 10, 'SuperTrend 多頭')
+      if (s.supertrendFlipBars != null && s.supertrendFlipBars <= 3) bump('up', 6, `SuperTrend 翻多（${s.supertrendFlipBars} 根前）`)
+    } else {
+      bump('dn', 10, 'SuperTrend 空頭')
+      if (s.supertrendFlipBars != null && s.supertrendFlipBars <= 3) bump('dn', 6, `SuperTrend 翻空（${s.supertrendFlipBars} 根前）`)
+    }
   }
 
   const strong = upScore >= dnScore ? up : dn
@@ -648,6 +732,16 @@ export function metPlanNote(m: MetContext, side: 'buy' | 'sell', trigger: number
   if (exit.text) bits.push(exit.text)
   if (m.shakeout.side === (isLong ? 'long' : 'short') && m.shakeout.text) bits.push(m.shakeout.text)
   if (m.pullback.side === (isLong ? 'long' : 'short') && m.pullback.text) bits.push(m.pullback.text)
+  // v2.12.64 — fresh SuperTrend flip / flow divergence aligned with the plan
+  // side ride the note (compact — the 160-char cap keeps zone/exit priority)
+  if (m.st.dir != null && m.st.flipBars != null && m.st.flipBars <= 3) {
+    const flipSide = m.st.dir === 1 ? 'buy' : 'sell'
+    if (flipSide === side) bits.push(`ST 翻${m.st.dir === 1 ? '多' : '空'}確認`)
+  }
+  if (m.vp.diverge != null) {
+    const dvSide = m.vp.diverge === 'bull' ? 'buy' : 'sell'
+    if (dvSide === side) bits.push('量利背馳')
+  }
   if (m.setup.ready) bits.push(m.setup.text)
   const chase = chaseNote(trigger, refPrice)
   if (chase) bits.push(chase)
