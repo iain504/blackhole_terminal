@@ -17,7 +17,7 @@ import { sessionOf } from '@/lib/sessions'
 import { useShallow } from 'zustand/react/shallow'
 import { TIMEFRAMES, fmtPrice, isCryptoSymbol, Bar, Timeframe } from '@/lib/market-types'
 import {
-  computeOverlays, computeRsi, computeMacd, computeVpt, stripMargins, indicatorsActive,
+  computeOverlays, computeRsi, computeMacd, volumeProfileSeries, stripMargins, indicatorsActive,
   loadIndicators, saveIndicators, normalizeIndicators, DEFAULT_INDICATORS,
   type IndicatorSettings, type LinePoint,
 } from '@/lib/indicators'
@@ -155,12 +155,11 @@ const fmtVolCompact = (v: number) =>
 /** Sign-prefixed value for MACD axis chips / strip titles. */
 const fmtSigned = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`
 
-/** Value label per pane: volume compact / RSI 2dp / MACD signed / VPT compact / price. */
+/** Value label per pane: volume compact / RSI 2dp / MACD signed / price. */
 const fmtPaneValue = (pane: DrawingPane | undefined, v: number) =>
   pane === 'vol' ? fmtVolCompact(v)
   : pane === 'rsi' ? v.toFixed(2)
   : pane === 'macd' ? fmtSigned(v)
-  : pane === 'vpt' ? fmtVolCompact(v)
   : fmtPrice(v)
 
   /** lightweight-charts series for every ENABLED indicator (slots optional). */
@@ -180,7 +179,6 @@ interface IndSeriesBundle {
   macdLine?: ISeriesApi<'Line'>
   macdSig?: ISeriesApi<'Line'>
   macdHist?: ISeriesApi<'Histogram'>
-  vpt?: ISeriesApi<'Line'>
 }
 
 /** Tiny numeric field for indicator params — commits on blur/Enter. Remounts
@@ -264,11 +262,10 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     vol: { top: number; bottom: number }
     rsi?: { top: number; bottom: number }
     macd?: { top: number; bottom: number }
-    vpt?: { top: number; bottom: number }
   } | null>(null)
-  // crosshair snapshot for the strip axis chips (RSI/MACD/VPT/vol value that
+  // crosshair snapshot for the strip axis chips (RSI/MACD/vol value that
   // follows the cursor while it is inside a strip); null when not hovering
-  const crossInfoRef = useRef<{ y: number; vol: number | null; rsi: number | null; macd: number | null; vpt: number | null } | null>(null)
+  const crossInfoRef = useRef<{ y: number; vol: number | null; rsi: number | null; macd: number | null } | null>(null)
   const barsRef = useRef<Bar[]>([])
   const hoverRef = useRef<string | null>(null)
   const feedStateRef = useRef('')
@@ -528,7 +525,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
       b.macdHist.setData(m.hist.map((h) => ({ time: h.time as UTCTimestamp, value: h.value, color: h.rising ? MACD_HIST_UP : MACD_HIST_DOWN })))
       b.lastPts['hist'] = m.hist.length > 0 ? m.hist[m.hist.length - 1].value : null
     }
-    if (b.vpt) put(b.vpt, computeVpt(bars), 'vpt')
   }, [])
 
   // Update ONLY the last point of each enabled indicator after a live tick or
@@ -569,7 +565,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         }
       }
     }
-    if (b.vpt) updLine(b.vpt, computeVpt(bars), 'vpt')
   }, [])
 
   // ---------- coordinate helpers ----------
@@ -662,7 +657,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     if (pane === 'vol') return volSeriesRef.current
     if (pane === 'rsi') return indSeriesRef.current?.rsi ?? null
     if (pane === 'macd') return indSeriesRef.current?.macdLine ?? null
-    if (pane === 'vpt') return indSeriesRef.current?.vpt ?? null
     return seriesRef.current
   }, [])
 
@@ -680,7 +674,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     try { const v = s.coordinateToPrice(y); return v == null ? null : Number(v) } catch { return null }
   }, [paneSeries])
 
-  /** which pane (price / vol / rsi / macd / vpt strip) a container-y coordinate is in. */
+  /** which pane (price / vol / rsi / macd strip) a container-y coordinate is in. */
   const paneAt = useCallback((y: number): DrawingPane => {
     const strips = indStripsRef.current
     const chart = chartRef.current
@@ -688,10 +682,8 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     let paneH = 0
     try { paneH = chart.paneSize().height } catch { return 'price' }
     if (!(paneH > 0)) return 'price'
-    const vptTop = strips.vpt ? strips.vpt.top * paneH : Infinity
     const macdTop = strips.macd ? strips.macd.top * paneH : Infinity
     const rsiTop = strips.rsi ? strips.rsi.top * paneH : Infinity
-    if (y >= vptTop) return 'vpt'
     if (y >= macdTop) return 'macd'
     if (y >= rsiTop) return 'rsi'
     if (y >= strips.vol.top * paneH) return 'vol'
@@ -844,7 +836,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         ctx.save()
         ctx.strokeStyle = 'rgba(63,63,70,0.5)'
         ctx.lineWidth = 1
-        for (const f of [strips.vol.top, strips.rsi?.top, strips.macd?.top, strips.vpt?.top]) {
+        for (const f of [strips.vol.top, strips.rsi?.top, strips.macd?.top]) {
           if (f == null || f <= 0.02 || f >= 1) continue
           const y = Math.round(f * paneH) + 0.5
           ctx.beginPath()
@@ -894,12 +886,8 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             xm += ctx.measureText(txt).width + 6
           }
         }
-        // v2.12.64 — VPT strip title + last value (量利線)
-        if (strips.vpt && ibS) {
-          const xv = stripLabel(strips.vpt.top, 'VPT', '#fb923c')
-          const vv = ibS.lastPts.vpt
-          if (vv != null && Number.isFinite(vv)) stripValue(xv, strips.vpt.top, fmtVolCompact(vv), '#fdba74')
-        }
+        // v2.12.64 — VPT strip title removed in v2.12.65 (Volume Profile is
+        // drawn ON the price pane — see the Volume Profile block below)
 
         // ---- right axis inside the strips ----
         let axisW = 0
@@ -981,23 +969,103 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             }
             if (zy != null && !chips.some((c) => Math.abs(c.y - zy) < 10)) axisLabel(zy, '0', '#71717a')
           }
-          // v2.12.64 — vpt strip: zero-line label + value chip (money-flow balance)
-          if (strips.vpt && ibS?.vpt) {
-            const pb = stripBox(strips.vpt)
-            const zy = pxOf(ibS.vpt, 0)
-            const lastVpt = ibS.lastPts.vpt
-            if (crossY != null && crossY >= pb.a && crossY <= pb.b && ci && ci.vpt != null && Number.isFinite(ci.vpt)) {
-              const vy = pxOf(ibS.vpt, ci.vpt) ?? crossY
-              chips.push({ y: vy, txt: fmtVolCompact(ci.vpt), color: '#fb923c', topPx: pb.a, botPx: pb.b })
-            } else if (lastVpt != null && Number.isFinite(lastVpt)) {
-              const ly = pxOf(ibS.vpt, lastVpt)
-              if (ly != null) chips.push({ y: ly, txt: fmtVolCompact(lastVpt), color: '#fb923c', topPx: pb.a, botPx: pb.b })
-            }
-            if (zy != null && !chips.some((c) => Math.abs(c.y - zy) < 10)) axisLabel(zy, '0', '#71717a')
-          }
           for (const c of chips) chip(c.y, c.txt, c.color, c.topPx, c.botPx)
         }
         ctx.restore()
+      }
+    }
+
+    // ---- v2.12.65 — Volume Profile (成交量分佈): volume AT PRICE drawn ON
+    // the price pane — left-anchored horizontal histogram (StockCharts
+    // Volume-by-Price style: sell/red + buy/green split per price zone), with
+    // the POC (heaviest row) + 70% Value Area guide lines on top. Computed
+    // over the VISIBLE bar slice on every pass: zooming or panning re-derives
+    // the profile, exactly like the reference tools — it is a viewport
+    // statistic, never a sub-window indicator.
+    {
+      const indVp = indRef.current.vp
+      if (indVp.enabled && chartRef.current && barsRef.current.length > 0) {
+        try {
+          const vr = chartRef.current.timeScale().getVisibleLogicalRange()
+          const bars = barsRef.current
+          if (vr) {
+            const from = Math.max(0, Math.floor(Number(vr.from)))
+            const to = Math.min(bars.length - 1, Math.ceil(Number(vr.to)))
+            if (to - from >= 3) {
+              const prof = volumeProfileSeries(bars.slice(from, to + 1), indVp.rows)
+              if (prof.poc != null && prof.vah != null && prof.val != null && prof.maxTotal > 0 && prof.rows.length > 0) {
+                let paneH = h
+                try {
+                  const ps = chartRef.current.paneSize()
+                  if (ps && ps.height > 0) paneH = ps.height
+                } catch { /* fallback: full container height */ }
+                let axisW = 0
+                try { axisW = chartRef.current.priceScale('right').width() } catch { /* disposed */ }
+                const priceBottom = indStripsRef.current ? indStripsRef.current.vol.top * paneH : paneH
+                const xR = w - axisW - 2 // right edge of the price pane
+                const maxW = Math.max(24, (xR - 10) * (indVp.widthPct / 100))
+                ctx.save()
+                ctx.beginPath()
+                ctx.rect(0, 0, w, priceBottom)
+                ctx.clip()
+                // histogram rows — sell (red) hugging the left edge, buy
+                // (green) continuing right (StockCharts two-color split)
+                for (const r of prof.rows) {
+                  if (r.total <= 0) continue
+                  const yt = yOf(r.high)
+                  const yb = yOf(r.low)
+                  if (yt == null || yb == null) continue
+                  const y0 = Math.min(yt, yb)
+                  const y1 = Math.max(yt, yb)
+                  if (y1 < 0 || y0 > priceBottom) continue // outside the visible price range
+                  const wBar = (r.total / prof.maxTotal) * maxW
+                  if (wBar < 1) continue
+                  const wSell = (r.sellVol / r.total) * wBar
+                  const y = Math.round(y0)
+                  const hh = Math.max(1, Math.round(y1 - y0))
+                  if (wSell > 0.5) {
+                    ctx.fillStyle = 'rgba(244,63,94,0.45)'
+                    ctx.fillRect(4, y, wSell, hh)
+                  }
+                  if (wBar - wSell > 0.5) {
+                    ctx.fillStyle = 'rgba(16,185,129,0.45)'
+                    ctx.fillRect(4 + wSell, y, wBar - wSell, hh)
+                  }
+                }
+                // POC + Value Area guide lines across the pane
+                const guide = (price: number, color: string, dash: number[]) => {
+                  const y = yOf(price)
+                  if (y == null || y < 0 || y > priceBottom) return
+                  ctx.setLineDash(dash)
+                  ctx.strokeStyle = color
+                  ctx.lineWidth = 1
+                  ctx.beginPath()
+                  ctx.moveTo(4, Math.round(y) + 0.5)
+                  ctx.lineTo(xR, Math.round(y) + 0.5)
+                  ctx.stroke()
+                  ctx.setLineDash([])
+                }
+                guide(prof.vah, 'rgba(251,191,36,0.4)', [4, 4])
+                guide(prof.val, 'rgba(251,191,36,0.4)', [4, 4])
+                guide(prof.poc, 'rgba(251,191,36,0.85)', [2, 3])
+                // right-edge labels — just inside the price axis gap
+                ctx.font = '9px ui-monospace, monospace'
+                ctx.textAlign = 'right'
+                ctx.textBaseline = 'middle'
+                const lbl = (price: number, txt: string, color: string) => {
+                  const y = yOf(price)
+                  if (y == null || y < 8 || y > priceBottom - 8) return
+                  ctx.fillStyle = color
+                  ctx.fillText(txt, xR - 4, Math.round(y))
+                }
+                lbl(prof.vah, `VAH ${fmtPrice(prof.vah)}`, 'rgba(253,230,138,0.7)')
+                lbl(prof.val, `VAL ${fmtPrice(prof.val)}`, 'rgba(253,230,138,0.7)')
+                lbl(prof.poc, `POC ${fmtPrice(prof.poc)}`, '#fbbf24')
+                ctx.restore()
+              }
+            }
+          }
+        } catch { /* chart disposed mid-pass */ }
       }
     }
 
@@ -1545,14 +1613,16 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     const volTop = strips.vol.top * paneH
     const rsiTop = strips.rsi ? strips.rsi.top * paneH : Infinity
     const macdTop = strips.macd ? strips.macd.top * paneH : Infinity
-    const vptTop = strips.vpt ? strips.vpt.top * paneH : Infinity
-    const nextTop = Math.min(rsiTop, macdTop, vptTop)
+    const nextTop = Math.min(rsiTop, macdTop)
     switch (pane) {
       case 'price': return { top: 0, bottom: volTop }
       case 'vol': return { top: volTop, bottom: Number.isFinite(nextTop) ? nextTop : paneH }
-      case 'rsi': return { top: rsiTop, bottom: Number.isFinite(macdTop) ? macdTop : Number.isFinite(vptTop) ? vptTop : paneH }
-      case 'macd': return { top: macdTop, bottom: Number.isFinite(vptTop) ? vptTop : paneH }
-      case 'vpt': return { top: vptTop, bottom: paneH }
+      case 'rsi': return { top: rsiTop, bottom: Number.isFinite(macdTop) ? macdTop : paneH }
+      case 'macd': return { top: macdTop, bottom: paneH }
+      // 'vpt' is a LEGACY pane (the v2.12.64 strip was removed in v2.12.65 —
+      // Volume Profile draws on the price pane now): a degenerate empty band
+      // keeps old drawings type-valid while rendering nothing
+      case 'vpt': return { top: paneH, bottom: paneH }
     }
   }
 
@@ -3327,7 +3397,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             vol: volBar?.value != null ? volBar.value : null,
             rsi: rvC(ibC.rsi),
             macd: rvC(ibC.macdLine),
-            vpt: rvC(ibC.vpt),
           }
         } else {
           crossInfoRef.current = null
@@ -3370,7 +3439,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             if (ib.macdLine) push('#f59e0b', 'MACD', rv(ib.macdLine))
             if (ib.macdSig) push('#a78bfa', 'sig', rv(ib.macdSig))
             if (ib.macdHist) push('#a1a1aa', 'hist', rv(ib.macdHist))
-            if (ib.vpt) push('#fb923c', 'VPT', rv(ib.vpt))
             indHtml = parts.length > 0 ? `<div class="mt-0.5 flex flex-wrap gap-x-2">${parts.join('')}</div>` : ''
           }
           leg.innerHTML =
@@ -4044,7 +4112,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
   // fast/slow/signal) changes neither → the series objects survive; the
   // refill effect after this one refreshes b.settings and recomputes their
   // data in place.
-  const indSetSig = `${ind.vwap.enabled ? 1 : 0}|${ind.sma.enabled ? 1 : 0}|${ind.ema.enabled ? 1 : 0}|${ind.bb.enabled ? 1 : 0}|${ind.rsi.enabled ? 1 : 0}|${ind.macd.enabled ? 1 : 0}|${ind.supertrend.enabled ? 1 : 0}|${ind.vpt.enabled ? 1 : 0}`
+  const indSetSig = `${ind.vwap.enabled ? 1 : 0}|${ind.sma.enabled ? 1 : 0}|${ind.ema.enabled ? 1 : 0}|${ind.bb.enabled ? 1 : 0}|${ind.rsi.enabled ? 1 : 0}|${ind.macd.enabled ? 1 : 0}|${ind.supertrend.enabled ? 1 : 0}|${ind.vp.enabled ? 1 : 0}`
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
@@ -4053,7 +4121,7 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     const destroyBundle = (b: IndSeriesBundle | null) => {
       indSeriesRef.current = null
       if (!b) return
-      for (const ser of [b.vwap, b.sma, b.ema, b.bbU, b.bbM, b.bbL, b.stUp, b.stDn, b.rsi, b.macdLine, b.macdSig, b.macdHist, b.vpt]) {
+      for (const ser of [b.vwap, b.sma, b.ema, b.bbU, b.bbM, b.bbL, b.stUp, b.stDn, b.rsi, b.macdLine, b.macdSig, b.macdHist]) {
         if (!ser) continue
         try { chart.removeSeries(ser) } catch { /* chart already disposed */ }
       }
@@ -4097,20 +4165,15 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         bundle.macdSig = chart.addLineSeries({ priceScaleId: 'macd', color: '#a78bfa', lineWidth: 1, ...overlayOpts, crosshairMarkerVisible: true })
         bundle.macdLine.createPriceLine({ price: 0, color: 'rgba(113,113,122,0.55)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' })
       }
-      // v2.12.64 — Volume Profit (VPT) strip: cumulative money-flow line on
-      // its own hidden scale, squeezed below MACD (price · vol · RSI · MACD · VPT)
-      if (s.vpt.enabled) {
-        bundle.vpt = chart.addLineSeries({ priceScaleId: 'vpt', color: '#fb923c', lineWidth: 1, ...overlayOpts, crosshairMarkerVisible: true })
-      }
       // squeeze price/volume upward when oscillator strips are enabled
-      if (s.rsi.enabled || s.macd.enabled || s.vpt.enabled) {
-        const m = stripMargins(s.rsi.enabled, s.macd.enabled, s.vpt.enabled)
+      // (v2.12.65 — Volume Profile needs no strip: it draws on the price pane)
+      if (s.rsi.enabled || s.macd.enabled) {
+        const m = stripMargins(s.rsi.enabled, s.macd.enabled)
         chart.priceScale('right').applyOptions({ scaleMargins: m.price })
         chart.priceScale('vol').applyOptions({ scaleMargins: m.vol })
         if (m.rsi) chart.priceScale('rsi').applyOptions({ scaleMargins: m.rsi })
         if (m.macd) chart.priceScale('macd').applyOptions({ scaleMargins: m.macd })
-        if (m.vpt) chart.priceScale('vpt').applyOptions({ scaleMargins: m.vpt })
-        indStripsRef.current = { price: m.price, vol: m.vol, rsi: m.rsi, macd: m.macd, vpt: m.vpt }
+        indStripsRef.current = { price: m.price, vol: m.vol, rsi: m.rsi, macd: m.macd }
       } else {
         indStripsRef.current = { price: { top: 0.1, bottom: 0.24 }, vol: { top: 0.82, bottom: 0 } }
       }
@@ -4136,6 +4199,13 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
       fillIndData(b)
     }
   }, [ind, indDataVer, fillIndData])
+
+  // v2.12.65 — Volume Profile reads indRef.current.vp directly off the overlay
+  // canvas (no series to rebuild): any settings change (enable/rows/width)
+  // needs one repaint pass — scheduleRedraw is rAF-deduped so this is cheap
+  useEffect(() => {
+    scheduleRedraw()
+  }, [ind, scheduleRedraw])
 
   // load drawings for this symbol
   useEffect(() => {
@@ -4581,6 +4651,23 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
                   </label>
                 </div>
               </div>
+              <div className="rounded-md px-1.5 py-1.5 transition-colors hover:bg-zinc-900/70">
+                <div className="flex items-center gap-2">
+                  <Switch checked={ind.vp.enabled} onCheckedChange={(v) => setInd((p) => ({ ...p, vp: { ...p.vp, enabled: v } }))} aria-label="Toggle Volume Profile" />
+                  <span className="font-medium text-amber-300">Volume Profile</span>
+                </div>
+                <div className="mt-1 flex items-center justify-end gap-3 text-zinc-500">
+                  <label className="flex items-center gap-1.5">
+                    rows
+                    <NumField label="Volume Profile row count" value={ind.vp.rows} min={6} max={60} onCommit={(v) => setInd((p) => ({ ...p, vp: { ...p.vp, rows: v } }))} />
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    width
+                    <NumField label="Volume Profile max width %" value={ind.vp.widthPct} min={10} max={50} step={5} onCommit={(v) => setInd((p) => ({ ...p, vp: { ...p.vp, widthPct: v } }))} />
+                  </label>
+                </div>
+                <div className="px-0.5 pt-0.5 text-[9px] leading-3 text-zinc-600">volume at price ON the chart · red sell / green buy · POC + 70% Value Area — heavy rows mark S/R</div>
+              </div>
               <div className="px-1.5 pb-1 pt-1.5 text-[9px] font-semibold uppercase tracking-widest text-zinc-600">Oscillators</div>
               <div className="rounded-md px-1.5 py-1.5 transition-colors hover:bg-zinc-900/70">
                 <div className="flex items-center justify-between gap-2">
@@ -4613,16 +4700,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
                     <NumField label="MACD signal" value={ind.macd.signal} min={1} max={200} onCommit={(v) => setInd((p) => ({ ...p, macd: { ...p.macd, signal: v } }))} />
                   </label>
                 </div>
-              </div>
-              <div className="rounded-md px-1.5 py-1.5 transition-colors hover:bg-zinc-900/70">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Switch checked={ind.vpt.enabled} onCheckedChange={(v) => setInd((p) => ({ ...p, vpt: { enabled: v } }))} aria-label="Toggle Volume Profit" />
-                    <span className="font-medium text-orange-400">Volume Profit</span>
-                  </div>
-                  <span className="text-[10px] text-zinc-600">VPT · 量利線</span>
-                </div>
-                <div className="px-0.5 pt-0.5 text-[9px] leading-3 text-zinc-600">cumulative money flow — price moves, VPT says whether volume backs it</div>
               </div>
               <div className="mt-1 border-t border-zinc-800/80 px-1.5 pt-1.5 text-[10px] leading-4 text-zinc-600">
                 Saved automatically · applies to every chart
@@ -5091,7 +5168,6 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
             : editValue.type === 'drawing' && editValue.pane === 'rsi' ? 'Set RSI level (0-100)'
             : editValue.type === 'drawing' && editValue.pane === 'vol' ? 'Set volume level'
             : editValue.type === 'drawing' && editValue.pane === 'macd' ? 'Set MACD level'
-            : editValue.type === 'drawing' && editValue.pane === 'vpt' ? 'Set VPT level'
             : undefined
           }
           onCancel={() => setEditValue(null)}

@@ -15,7 +15,9 @@ import { detectSrLevels } from '@/lib/sr'
 // v2.12.64 — SuperTrend + Volume Profit join the auto-trade core: the same
 // pure math the chart draws feeds the snapshot the M.E.T. engine + the
 // adjudicator prompt consume (one implementation, two consumers).
-import { supertrendSeries, vptSeries } from '@/lib/indicators'
+// v2.12.65 — Volume Profile (成交量分佈) core read joins too: POC + 70%
+// Value Area position — the auction-theory context for the M.E.T. engine.
+import { supertrendSeries, vptSeries, volumeProfileSeries } from '@/lib/indicators'
 
 // ---- chat wire types (browser ⇔ our route) --------------------------------
 
@@ -116,6 +118,15 @@ export interface ChartSnapshot {
   vpt: number | null // last VPT value (Σ vol×pctChange, anchor = first bar)
   vptSlopePct: number | null // 5-bar VPT change as % of |VPT| (±∞ clamped)
   vptDiverge: 'bull' | 'bear' | null // price-vs-flow divergence read (20 bars)
+  // v2.12.65 — Volume Profile core read (成交量分佈 over the FULL loaded
+  // series): POC + 70% Value Area boundaries + where price sits relative to
+  // the value area — auction theory: above VA = buyers in control, below VA
+  // = sellers in control, inside = balance (POC is the magnet).
+  vpPoc: number | null // Point of Control price (heaviest volume row mid)
+  vpVah: number | null // Value Area high
+  vpVal: number | null // Value Area low
+  vpPocDistPct: number | null // price → POC distance as % of price
+  vpPos: 'above' | 'inside' | 'below' | null // price vs the value area
 }
 
 export interface HigherTfContext {
@@ -415,6 +426,18 @@ export function buildChartSnapshot(
         vptDiverge: vptDivergence(bars, vp),
       }
     })(),
+    // v2.12.65 — Volume Profile over the FULL loaded series (24 rows here;
+    // the chart draws its own profile over the VISIBLE slice)
+    ...(() => {
+      const prof = volumeProfileSeries(bars as never, 24)
+      let pos: 'above' | 'inside' | 'below' | null = null
+      let pocDist: number | null = null
+      if (prof.poc != null && prof.vah != null && prof.val != null) {
+        pos = last > prof.vah ? 'above' : last < prof.val ? 'below' : 'inside'
+        if (last > 0) pocDist = (Math.abs(last - prof.poc) / last) * 100
+      }
+      return { vpPoc: prof.poc, vpVah: prof.vah, vpVal: prof.val, vpPocDistPct: pocDist, vpPos: pos }
+    })(),
   }
 }
 
@@ -446,6 +469,8 @@ export function snapshotToText(s: ChartSnapshot): string {
     // v2.12.64 — SuperTrend + Volume Profit core reads
     `SuperTrend(10,3): ${s.supertrendDir == null ? 'n/a' : `${s.supertrendDir === 1 ? 'UP — line below price (trailing support)' : 'DOWN — line above price (trailing resistance)'}`} · line ${n(s.supertrendLine, 4)}${s.supertrendFlipBars != null ? ` · flipped ${s.supertrendFlipBars} bar${s.supertrendFlipBars === 1 ? '' : 's'} ago` : ''}`,
     `VPT (volume profit, money flow): value ${s.vpt == null ? 'n/a' : fmtCompact(s.vpt)} · 5-bar slope ${s.vptSlopePct == null ? 'n/a' : `${s.vptSlopePct >= 0 ? '+' : ''}${n(s.vptSlopePct)}%`}${s.vptDiverge != null ? ` · ${s.vptDiverge === 'bull' ? 'BULLISH divergence — price lower low, flow higher low (selling exhausted)' : 'BEARISH divergence — price higher high, flow lower high (buying exhausted)'}` : ''}`,
+    // v2.12.65 — Volume Profile (volume at price over the loaded series)
+    `Volume Profile: POC ${n(s.vpPoc, 4)}${s.vpPocDistPct != null ? ` (${n(s.vpPocDistPct)}% away)` : ''} · Value Area 70% ${n(s.vpVal, 4)}–${n(s.vpVah, 4)} · price ${s.vpPos == null ? 'n/a' : s.vpPos.toUpperCase()} the value area — above VA = buyers in control, below VA = sellers in control, inside = balance (POC is the magnet)`,
   ]
   if (s.htf) {
     lines.push(

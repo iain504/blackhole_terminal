@@ -33,15 +33,17 @@ export interface IndicatorSettings {
   // v2.12.64 — SuperTrend: ATR(period)×mult trailing stop flipped by the
   // close crossing the band; the single most popular trend-follow filter.
   supertrend: { enabled: boolean; period: number; mult: number }
-  // v2.12.64 — Volume Profit (VPT 量利線): cumulative Σ volume×(Δclose/prevClose)
-  // — price makes the move, VPT says whether volume backs it (money flow).
-  vpt: { enabled: boolean }
+  // v2.12.65 — Volume Profile (成交量分佈): horizontal volume-at-price
+  // histogram drawn ON the price pane (StockCharts Volume-by-Price / TradingView
+  // Volume Profile style — NEVER a sub-window). rows = price bins, widthPct =
+  // the widest row as % of the price-pane width; POC + 70% Value Area ride on top.
+  vp: { enabled: boolean; rows: number; widthPct: number }
 }
 
 // VWAP defaults ON — the day-trading community's #1 intraday tool (trend
 // filter: long above / short below; dynamic support/resistance).
-// SuperTrend + VPT default OFF (opt-in — an existing layout never changes
-// shape just because a new indicator shipped).
+// SuperTrend + Volume Profile default OFF (opt-in — an existing layout never
+// changes shape just because a new indicator shipped).
 export const DEFAULT_INDICATORS: IndicatorSettings = {
   vwap: { enabled: true },
   sma: { enabled: true, period: 20 },
@@ -50,7 +52,7 @@ export const DEFAULT_INDICATORS: IndicatorSettings = {
   rsi: { enabled: false, period: 14 },
   macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
   supertrend: { enabled: false, period: 10, mult: 3 },
-  vpt: { enabled: false },
+  vp: { enabled: false, rows: 24, widthPct: 30 },
 }
 
 const clampInt = (v: number, min: number, max: number) =>
@@ -92,8 +94,12 @@ export function normalizeIndicators(raw: unknown): IndicatorSettings {
       period: clampInt(o.supertrend?.period ?? d.supertrend.period, 2, 100),
       mult: Math.min(10, Math.max(0.5, Number(o.supertrend?.mult ?? d.supertrend.mult) || d.supertrend.mult)),
     },
-    vpt: {
-      enabled: Boolean(o.vpt?.enabled ?? d.vpt.enabled),
+    // v2.12.65 — Volume Profile (the stored v2.12.64 `vpt` key is intentionally
+    // dropped: that sub-window strip was the WRONG shape and is gone)
+    vp: {
+      enabled: Boolean(o.vp?.enabled ?? d.vp.enabled),
+      rows: clampInt(o.vp?.rows ?? d.vp.rows, 6, 60),
+      widthPct: Math.min(50, Math.max(10, Number(o.vp?.widthPct ?? d.vp.widthPct) || d.vp.widthPct)),
     },
   }
 }
@@ -396,9 +402,115 @@ export function vptSeries(bars: BarInput[]): (number | null)[] {
   return out
 }
 
-/** VPT oscillator points for the bottom strip. */
-export function computeVpt(bars: BarInput[]): LinePoint[] {
-  return zip(bars, vptSeries(bars))
+// v2.12.65 — Volume Profile (成交量分佈) — volume AT PRICE, drawn on the pane
+// ----------------------------------------------------------------------------
+
+export interface VolumeProfileRow {
+  low: number
+  high: number
+  mid: number
+  buyVol: number
+  sellVol: number
+  total: number
+}
+
+export interface VolumeProfile {
+  rows: VolumeProfileRow[]
+  /** price of the heaviest row (Point of Control) — null when no volume */
+  poc: number | null
+  /** 70% Value Area bounds (TradingView convention) */
+  vah: number | null
+  val: number | null
+  /** widest row volume (the histogram scale denominator) */
+  maxTotal: number
+  totalVol: number
+  rangeLow: number
+  rangeHigh: number
+  barCount: number
+}
+
+const EMPTY_VP = (rangeLow: number, rangeHigh: number): VolumeProfile => ({
+  rows: [], poc: null, vah: null, val: null, maxTotal: 0, totalVol: 0,
+  rangeLow, rangeHigh, barCount: 0,
+})
+
+/**
+ * Volume Profile over the given bars (StockCharts Volume-by-Price math with
+ * TradingView's POC / 70% Value Area on top):
+ *   1. high→low range of the bars → `rows` equal price zones;
+ *   2. each bar's volume spreads EVENLY across the zones its [low, high]
+ *      range overlaps (range-weighted — closer to how trades actually print
+ *      inside the bar than a close-only bucket);
+ *   3. per-row volume splits by candle direction (close ≥ open = buy);
+ *   4. POC = heaviest row; Value Area = expand outward from POC toward the
+ *      heavier neighbor until ≥70% of total volume is enclosed.
+ * Feed it the VISIBLE bar slice on the chart (the profile is a viewport
+ * statistic — zooming recomputes it, exactly like StockCharts/TradingView).
+ */
+export function volumeProfileSeries(bars: BarInput[], rows = 24): VolumeProfile {
+  const clean = bars.filter((b) =>
+    Number.isFinite(b.high) && Number.isFinite(b.low) && Number.isFinite(b.close) &&
+    Number.isFinite(b.volume) && b.volume >= 0 && b.high >= b.low,
+  )
+  if (clean.length === 0) return EMPTY_VP(0, 0)
+  const rangeLow = Math.min(...clean.map((b) => b.low))
+  const rangeHigh = Math.max(...clean.map((b) => b.high))
+  if (!(rangeHigh > rangeLow)) return EMPTY_VP(rangeLow, rangeHigh)
+  const n = Math.min(80, Math.max(4, Math.round(rows)))
+  const binH = (rangeHigh - rangeLow) / n
+  const out: VolumeProfileRow[] = Array.from({ length: n }, (_, i) => ({
+    low: rangeLow + i * binH,
+    high: rangeLow + (i + 1) * binH,
+    mid: rangeLow + (i + 0.5) * binH,
+    buyVol: 0,
+    sellVol: 0,
+    total: 0,
+  }))
+  for (const b of clean) {
+    const span = b.high - b.low
+    if (!(span > 0)) continue // doji with zero range — nothing to distribute
+    const vol = b.volume
+    const buy = b.close >= b.open
+    const startZ = Math.max(0, Math.min(n - 1, Math.floor((b.low - rangeLow) / binH)))
+    const endZ = Math.max(0, Math.min(n - 1, Math.floor((b.high - rangeLow - 1e-12) / binH)))
+    for (let z = startZ; z <= endZ; z++) {
+      const overlap = Math.min(b.high, out[z].high) - Math.max(b.low, out[z].low)
+      if (overlap <= 0) continue
+      const share = vol * (overlap / span)
+      if (buy) out[z].buyVol += share
+      else out[z].sellVol += share
+      out[z].total += share
+    }
+  }
+  const totalVol = out.reduce((a, r) => a + r.total, 0)
+  const maxTotal = out.reduce((a, r) => Math.max(a, r.total), 0)
+  if (!(totalVol > 0) || !(maxTotal > 0)) return { ...EMPTY_VP(rangeLow, rangeHigh), rows: out, barCount: clean.length }
+  let pocIdx = 0
+  for (let i = 1; i < n; i++) if (out[i].total > out[pocIdx].total) pocIdx = i
+  // 70% Value Area: expand from POC outward, always absorbing the heavier
+  // neighbor pair (TradingView's algorithm)
+  let lo = pocIdx
+  let hi = pocIdx
+  let vaVol = out[pocIdx].total
+  const target = totalVol * 0.7
+  while (vaVol < target && (lo > 0 || hi < n - 1)) {
+    const upVol = hi < n - 1 ? out[hi + 1].total : -1
+    const dnVol = lo > 0 ? out[lo - 1].total : -1
+    if (upVol < 0 && dnVol < 0) break
+    if (upVol >= dnVol) { hi++; vaVol += upVol }
+    else { lo--; vaVol += dnVol }
+  }
+  return {
+    rows: out,
+    poc: out[pocIdx].mid,
+    vah: out[hi].high,
+    val: out[lo].low,
+    maxTotal,
+    totalVol,
+    rangeLow,
+    rangeHigh,
+    barCount: clean.length,
+  }
 }
 
 // --------------------------- chart-facing helpers ---------------------------
@@ -500,26 +612,22 @@ export function computeMacd(bars: BarInput[], fast: number, slow: number, signal
  * Bottom-strip layout for the oscillator panes (lightweight-charts v4 has no
  * real multi-pane support — oscillators are separate price scales squeezed
  * into stacked strips at the bottom of the pane). Stacked top→bottom:
- * price · volume · RSI · MACD · VPT (v2.12.64).
+ * price · volume · RSI · MACD (v2.12.65 dropped the VPT strip — Volume
+ * Profile is drawn ON the price pane, not in a sub-window).
  */
 export interface StripMargins {
   price: { top: number; bottom: number }
   vol: { top: number; bottom: number }
   rsi?: { top: number; bottom: number }
   macd?: { top: number; bottom: number }
-  vpt?: { top: number; bottom: number }
 }
 
 const VOL_H = 0.18
 const OSC_H = 0.2
 
-export function stripMargins(hasRsi: boolean, hasMacd: boolean, hasVpt = false): StripMargins {
+export function stripMargins(hasRsi: boolean, hasMacd: boolean): StripMargins {
   let used = 0
   const out: StripMargins = { price: { top: 0.1, bottom: 0 }, vol: { top: 0, bottom: 0 } }
-  if (hasVpt) {
-    out.vpt = { top: 1 - used - OSC_H, bottom: used }
-    used += OSC_H
-  }
   if (hasMacd) {
     out.macd = { top: 1 - used - OSC_H, bottom: used }
     used += OSC_H
@@ -543,6 +651,6 @@ export function indicatorsActive(s: IndicatorSettings): number {
   if (s.rsi.enabled) n++
   if (s.macd.enabled) n++
   if (s.supertrend.enabled) n++
-  if (s.vpt.enabled) n++
+  if (s.vp.enabled) n++
   return n
 }

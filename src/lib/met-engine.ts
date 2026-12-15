@@ -84,6 +84,9 @@ export interface MetContext {
   st: SuperTrendRead
   /** v2.12.64 — Volume Profit (VPT 量利線) read: slope + divergence — core flow read */
   vp: VptRead
+  /** v2.12.65 — Volume Profile (成交量分佈) read: POC + 70% Value Area position
+   *  — the auction-theory context (above VA = buyers, below = sellers) */
+  vprofile: VProfileRead
 }
 
 const fmtPx = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(3) : n.toFixed(4))
@@ -111,6 +114,8 @@ export function metVerdict(s: ChartSnapshot): MetContext {
   // v2.12.64 — the two new core indicator reads (SuperTrend + 量利線)
   const metSt = supertrendRead(s)
   const metVp = vptRead(s)
+  // v2.12.65 — Volume Profile (volume-at-price auction context)
+  const metVprof = vprofileRead(s)
   const px = s.lastClose
   const longEdges: MetEdge[] = []
   const shortEdges: MetEdge[] = []
@@ -218,6 +223,15 @@ export function metVerdict(s: ChartSnapshot): MetContext {
   if (metVp.diverge === 'bull') longEdges.push({ cat: '量能', desc: '量利底背馳（跌勢衰竭）', w: 2 })
   else if (metVp.diverge === 'bear') shortEdges.push({ cat: '量能', desc: '量利頂背馳（升勢衰竭）', w: 2 })
 
+  // --- v2.12.65 — Volume Profile edges (關鍵位: the volume histogram IS the
+  // crowd's footprint — heavy rows = acceptance = S/R; riding the right side
+  // of the value area is one contextual edge, never a trigger on its own).
+  if (metVprof.pos === 'above') {
+    longEdges.push({ cat: '關鍵位', desc: '價在 Value Area 上方（買方掌控，回測 VAH 視支撐）', w: 1 })
+  } else if (metVprof.pos === 'below') {
+    shortEdges.push({ cat: '關鍵位', desc: '價在 Value Area 下方（賣方掌控，反彈 VAL 視阻力）', w: 1 })
+  }
+
   const longW = longEdges.reduce((a, e) => a + e.w, 0)
   const shortW = shortEdges.reduce((a, e) => a + e.w, 0)
   const { leader, dominance } = summarize(longEdges, shortEdges, longW, shortW, false, tm)
@@ -245,7 +259,7 @@ export function metVerdict(s: ChartSnapshot): MetContext {
     : null
 
   const sum3 = summarize(longEdges, shortEdges, longW, shortW, meta, tm)
-  return { longEdges, shortEdges, longW, shortW, leader: sum3.leader, dominance: sum3.dominance, meta, zone, summary: sum3.summary, tm, zones, shakeout, setup, ma: metMa, pullback: metPullback, layers, exit, st: metSt, vp: metVp }
+  return { longEdges, shortEdges, longW, shortW, leader: sum3.leader, dominance: sum3.dominance, meta, zone, summary: sum3.summary, tm, zones, shakeout, setup, ma: metMa, pullback: metPullback, layers, exit, st: metSt, vp: metVp, vprofile: metVprof }
 }
 
 /** zone line for the prompt/log — null when no M.E.T.A. zone */
@@ -298,6 +312,32 @@ export function vptRead(s: ChartSnapshot): VptRead {
   if (s.vptDiverge === 'bull') bits.push('底背馳（跌勢衰竭）')
   else if (s.vptDiverge === 'bear') bits.push('頂背馳（升勢衰竭）')
   return { slopePct: s.vptSlopePct ?? null, diverge: s.vptDiverge ?? null, text: bits.join(' · ') }
+}
+
+// ---- v2.12.65 — Volume Profile (成交量分佈) — the volume-at-price core read -
+
+export interface VProfileRead {
+  pos: 'above' | 'inside' | 'below' | null
+  poc: number | null
+  vah: number | null
+  val: number | null
+  pocDistPct: number | null
+  /** 「VP 價在價值區上方 · POC 222.4 距 0.8%」 — '' when the data can't carry it */
+  text: string
+}
+
+/** Volume Profile read from the snapshot's POC/VA fields (ai-trade.ts computes
+ *  the profile on the FULL loaded series). Auction-theory context: price above
+ *  the 70% Value Area = buyers in control (pullbacks to VAH are support);
+ *  below = sellers in control (rallies to VAL are resistance); inside =
+ *  balance where the POC acts as the magnet (Ch.18-28 S/R 家族的量價版). */
+export function vprofileRead(s: ChartSnapshot): VProfileRead {
+  if (s.vpPoc == null || s.vpVah == null || s.vpVal == null || s.vpPos == null) {
+    return { pos: null, poc: null, vah: null, val: null, pocDistPct: null, text: '' }
+  }
+  const bits = [`VP 價在價值區${s.vpPos === 'above' ? '上方（買方掌控）' : s.vpPos === 'below' ? '下方（賣方掌控）' : '內（平衡市）'}`]
+  bits.push(`POC ${fmtPx(s.vpPoc)}${s.vpPocDistPct != null && s.vpPocDistPct < 1 ? ' 貼價（磁吸位）' : ''}`)
+  return { pos: s.vpPos, poc: s.vpPoc, vah: s.vpVah, val: s.vpVal, pocDistPct: s.vpPocDistPct ?? null, text: bits.join(' · ') }
 }
 
 // ---- v2.12.62 — Edge 1: Momentum & Trend (Ch.10-17 強勢 vs 一般趨勢) --------
@@ -742,6 +782,8 @@ export function metPlanNote(m: MetContext, side: 'buy' | 'sell', trigger: number
     const dvSide = m.vp.diverge === 'bull' ? 'buy' : 'sell'
     if (dvSide === side) bits.push('量利背馳')
   }
+  // v2.12.65 — Volume Profile value-area side agrees with the plan side
+  if (m.vprofile.pos === (isLong ? 'above' : 'below')) bits.push('VP 價值區同向')
   if (m.setup.ready) bits.push(m.setup.text)
   const chase = chaseNote(trigger, refPrice)
   if (chase) bits.push(chase)

@@ -646,6 +646,15 @@ export function screenSymbol(s: ChartSnapshot, cfg: Record<string, StrategyTunin
         c.edge = clampN(c.edge + (c.side === dvSide ? 2 : -2), 20, 95)
       }
     }
+    // v2.12.65 — Volume Profile value-area position (auction context): price
+    // above VA favors the buy side, below VA favors the sell side (±1 — the
+    // balance zone carries no opinion; fighting the value area costs edge).
+    if (met.vprofile.pos === 'above' || met.vprofile.pos === 'below') {
+      const vaSide: 'buy' | 'sell' = met.vprofile.pos === 'above' ? 'buy' : 'sell'
+      for (const c of all) {
+        c.edge = clampN(c.edge + (c.side === vaSide ? 1 : -1), 20, 95)
+      }
+    }
   }
   const best = (side: 'buy' | 'sell') =>
     all.filter((c) => c.side === side).sort((a, b) => b.edge - a.edge)[0] ?? null
@@ -690,12 +699,14 @@ export function strategyBlockText(cands: StrategyCandidate[]): string {
         `[M.E.T. 均線] ${maLine} — EP4：均線不可單獨作為進場理由（需疊 ≥1 個其他優勢）；「閘門生效」側不得以均線當支撐/阻力依據（TSLA 200MA 教訓）；止損絕不放支撐面上，有第二層時藏第二層外側，第二層即跌破後的再進場計劃（每個計劃必須附再進場劇本）。`,
       )
     }
-    // v2.12.64 — SuperTrend + 量利線 (the two new CORE indicators) ride the
-    // header once: direction/flip age + flow slope/divergence + the trigger
-    // discipline (fresh flip = trigger-grade; divergence = money turned first)
-    if (met.st.text || met.vp.text) {
+    // v2.12.64/65 — SuperTrend + 量利線 + Volume Profile (the new CORE
+    // indicators) ride the header once: direction/flip age + flow slope and
+    // divergence + the volume-at-price auction context + the trigger
+    // discipline (fresh flip = trigger-grade; divergence = money turned first;
+    // heavy VP rows = acceptance = S/R)
+    if (met.st.text || met.vp.text || met.vprofile.text) {
       head.push(
-        `[M.E.T. SuperTrend·量利] ${[met.st.text, met.vp.text].filter(Boolean).join(' · ')} — SuperTrend 翻轉 ≤3 根 = 觸發級確認（跟進走勢）；量利背馳 = 資金先於價格轉向（逆背馳側棄用）；順 SuperTrend 方向者 edge 已加權，逆方向者已降權。`,
+        `[M.E.T. SuperTrend·量利·VP分佈] ${[met.st.text, met.vp.text, met.vprofile.text].filter(Boolean).join(' · ')} — SuperTrend 翻轉 ≤3 根 = 觸發級確認（跟進走勢）；量利背馳 = 資金先於價格轉向（逆背馳側棄用）；Value Area 上方買方掌控 / 下方賣方掌控，長條堆疊區 = 成交密集支撐阻力；順 SuperTrend 方向者 edge 已加權，逆方向者已降權。`,
       )
     }
   }
