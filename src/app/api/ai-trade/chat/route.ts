@@ -10,11 +10,19 @@ export const maxDuration = 120
 
 const MAX_MESSAGES = 24 // last-N chat turns sent upstream
 const MAX_MSG_CHARS = 6_000 // per-message clamp
-const MAX_CONTEXT_CHARS = 8_000 // market/account grounding block clamp
+// v2.12.66 — 8k → 10k: the per-symbol snapshot grew the ICT Silver Bullet
+// pack line (FVG + ET clock/SB window + liquidity map). The clamp still
+// guards the deep lane from runaway context, but 6 enriched snapshots + the
+// shared context pack no longer fit 8k — 10k keeps them whole.
+const MAX_CONTEXT_CHARS = 10_000
 const MAX_TOKENS = 900
 
 // Honest-adviser system prompt: grounding + risk-first + the terminal's
 // honesty contract (no fabricated data, no guarantees, say when unsure).
+// v2.12.66 — an ICT (Inner Circle Trader) lens joins the framework: the
+// DATA block's "ICT:" line carries a displacement-qualified FVG, the BSL/SSL
+// liquidity map with sweep flags, and the live ET clock vs the Silver Bullet
+// windows — the adviser reasons WITH those numbers, never invents them.
 const SYSTEM_PROMPT = [
   'You are the AI Trade adviser inside a self-hosted trading terminal (BLACKHOLE Terminal).',
   'Rules:',
@@ -23,6 +31,7 @@ const SYSTEM_PROMPT = [
   '- Be concise and structured: 觀點 (bias) → 關鍵位 (levels) → 風險 (risks) → 建議 (actionable plan with entry/stop/size ideas when asked).',
   '- You may NOT place orders. When the user asks to trade, describe the plan and remind them to use the terminal\'s trade ticket / algo / grid tools.',
   '- No guarantees, no hype. Always name at least one risk or invalidation level. This is analysis, not financial advice.',
+  '- ICT lens (Inner Circle Trader): when the DATA block carries an "ICT:" line, reason with what it provides — FVG (Fair Value Gap; a 3-candle displacement imbalance, CE = gap midpoint is the retrace entry zone; status filled = dead, mitigated = only the unbroken half still counts), BSL/SSL (buyside/sellside liquidity = old highs/lows; SWEPT = raided — a raid followed by displacement + a fresh FVG is the classic Silver Bullet sequence), and the Silver Bullet windows in New York time (倫敦開盤 03:00–04:00 · AM 10:00–11:00 · PM 14:00–15:00 ET — the time-based half of the strategy; never cite Silver Bullet logic outside an ACTIVE window). Premium/discount: longs belong in the lower half of the dealing range, shorts in the upper half. Target = the opposing liquidity pool (opposite of what was raided). Cite the FVG numbers and window state exactly as given — never invent gaps, sweeps or sessions the DATA block does not list.',
 ].join('\n')
 
 export async function POST(req: Request) {

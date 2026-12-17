@@ -1,5 +1,10 @@
 // AI Trade — adviser shared types + chart snapshot math.
 //
+// v2.12.66 — ICT (Inner Circle Trader) Silver Bullet pack joins the snapshot:
+// FVG (fair value gap) detection + ET clock / Silver Bullet window state + the
+// BSL/SSL sweep flags — the prompt teaches the raid→MSS→FVG-retrace sequence,
+// but the DATA must carry the actual gap/session numbers (grounded ICT, not
+// vibes). Same rule as every pack here: pure math, honest degradation.
 // v2.12.57 — the built-in EdgeZero model whitelist (edge0-8b/edge0-35b) is
 // GONE. AI functions resolve through the user's own Settings → AI Agent API
 // endpoint (endpoint + model + API key) or the operator env lane
@@ -11,6 +16,7 @@
 // code: no env reads here.
 
 import type { Bar } from '@/lib/market-types'
+import { etMinutesOfDay } from '@/lib/sessions'
 import { detectSrLevels } from '@/lib/sr'
 // v2.12.64 — SuperTrend + Volume Profit join the auto-trade core: the same
 // pure math the chart draws feeds the snapshot the M.E.T. engine + the
@@ -127,6 +133,27 @@ export interface ChartSnapshot {
   vpVal: number | null // Value Area low
   vpPocDistPct: number | null // price → POC distance as % of price
   vpPos: 'above' | 'inside' | 'below' | null // price vs the value area
+  // v2.12.66 — ICT (Inner Circle Trader) Silver Bullet pack, computed on the
+  // FULL loaded bars (FVG) + the live ET clock (session windows):
+  // · FVG = 3-candle displacement imbalance — the retrace magnet the ICT
+  //   Silver Bullet enters on (CE = gap midpoint); status honest: an old gap
+  //   the tape already rebalanced is reported filled so the model never
+  //   resurrects a dead imbalance.
+  // · SB window = the time-based half of the strategy — London Open 03:00–04:00,
+  //   AM 10:00–11:00, PM 14:00–15:00 ET. The model cannot infer the wall clock
+  //   from OHLCV — without this line the windows are unfalsifiable.
+  fvgSide: 'bull' | 'bear' | null // bull = demand imbalance up, bear = supply down
+  fvgTop: number | null // gap upper bound
+  fvgBottom: number | null // gap lower bound
+  fvgBarsAgo: number | null // bars since the gap completed (0 = last bar)
+  fvgStatus: 'open' | 'mitigated' | 'filled' | null // untouched / partially traded into / fully rebalanced
+  fvgPricePos: 'above' | 'inside' | 'below' | null // where price sits vs the gap NOW
+  etWeekday: string | null // "Tue" — weekend tape makes SB windows moot
+  etClock: string | null // "10:47" New York wall clock at snapshot time
+  sbWindow: 'london-open' | 'am' | 'pm' | null // active Silver Bullet window
+  sbMinsLeft: number | null // minutes remaining in the active window
+  sbNextWindow: 'london-open' | 'am' | 'pm' | null
+  sbNextMins: number | null
 }
 
 export interface HigherTfContext {
@@ -136,6 +163,127 @@ export interface HigherTfContext {
   sma20: number | null
   sma50: number | null
   rsi14: number | null
+}
+
+// ---- v2.12.66 — ICT Silver Bullet primitives (pure, client-safe)  -----------
+
+export type SbWindowKind = 'london-open' | 'am' | 'pm'
+
+/** The three one-hour Silver Bullet windows, ET minutes-of-day (New York
+ *  time — ICT's own clock, not the user's timezone):
+ *  london-open 03:00–04:00 · am 10:00–11:00 · pm 14:00–15:00. */
+const SB_WINDOWS: { kind: SbWindowKind; start: number; end: number; zh: string }[] = [
+  { kind: 'london-open', start: 3 * 60, end: 4 * 60, zh: '倫敦開盤' },
+  { kind: 'am', start: 10 * 60, end: 11 * 60, zh: 'AM' },
+  { kind: 'pm', start: 14 * 60, end: 15 * 60, zh: 'PM' },
+]
+
+let etWdFmt: Intl.DateTimeFormat | null = null
+function etWeekdayOf(timeSec: number): string {
+  if (!etWdFmt) {
+    etWdFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short' })
+  }
+  try {
+    return etWdFmt.format(new Date(timeSec * 1000))
+  } catch {
+    return 'Mon'
+  }
+}
+
+/** ET wall clock + Silver Bullet window state at `timeSec`. Outside every
+ *  window the NEXT window (and minutes to it) is reported — the prompt uses
+ *  this to forbid out-of-window SB reasoning while still naming the clock. */
+export function silverBulletContext(timeSec: number): {
+  weekday: string
+  clock: string
+  inWindow: SbWindowKind | null
+  minsLeft: number | null
+  nextWindow: SbWindowKind | null
+  nextMins: number | null
+} {
+  const min = etMinutesOfDay(timeSec)
+  const weekday = etWeekdayOf(timeSec)
+  const clock = `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`
+  const active = SB_WINDOWS.find((w) => min >= w.start && min < w.end)
+  if (active) {
+    return { weekday, clock, inWindow: active.kind, minsLeft: active.end - min, nextWindow: null, nextMins: null }
+  }
+  const upcoming = SB_WINDOWS.find((w) => min < w.start)
+  if (upcoming) {
+    return { weekday, clock, inWindow: null, minsLeft: null, nextWindow: upcoming.kind, nextMins: upcoming.start - min }
+  }
+  // past the PM window → next is tomorrow's London Open
+  return { weekday, clock, inWindow: null, minsLeft: null, nextWindow: 'london-open', nextMins: 24 * 60 - min + SB_WINDOWS[0].start }
+}
+
+export interface IctFvg {
+  side: 'bull' | 'bear'
+  top: number
+  bottom: number
+  barsAgo: number // 0 = completed by the last bar
+  status: 'open' | 'mitigated' | 'filled'
+}
+
+/**
+ * v2.12.66 — Fair Value Gap scan (newest-first, displacement-qualified):
+ *   bull FVG = bar[i].low > bar[i-2].high → gap [high[i-2], low[i]]
+ *   bear FVG = bar[i].high < bar[i-2].low → gap [high[i], low[i-2]]
+ * Displacement filter (ICT: an FVG is the footprint of energetic one-sided
+ * order flow): the MIDDLE candle's true range must be ≥ 1.2× the window's
+ * average TR and the gap itself ≥ 0.15× avgTR — without it every choppy tape
+ * sprays micro-gaps and the pack turns into noise.
+ * Status: a later bar trading fully THROUGH the gap = filled (dead);
+ * entering it = mitigated (CE still valid); untouched = open (the magnet).
+ * Prefers the freshest usable gap; if every recent gap is already rebalanced
+ * it reports the newest filled one (≤10 bars old) so the model sees the
+ * rebalance instead of imagining none ever existed.
+ */
+function detectFvg(bars: Bar[], lookback = 40): IctFvg | null {
+  const n = bars.length
+  if (n < 8) return null
+  const from = Math.max(2, n - lookback)
+  // window average TR (displacement yardstick)
+  let trSum = 0
+  let trN = 0
+  for (let i = Math.max(1, n - lookback); i < n; i++) {
+    const b = bars[i]
+    const pc = bars[i - 1].close
+    if (![b.high, b.low, pc].every(Number.isFinite) || pc <= 0) continue
+    trSum += Math.max(b.high - b.low, Math.abs(b.high - pc), Math.abs(b.low - pc))
+    trN++
+  }
+  const avgTr = trN > 0 ? trSum / trN : 0
+  if (avgTr <= 0) return null
+  let newestFilled: IctFvg | null = null
+  for (let i = n - 1; i >= from; i--) {
+    const c1 = bars[i - 2]
+    const c2 = bars[i - 1]
+    const c3 = bars[i]
+    if (![c1?.high, c1?.low, c2?.high, c2?.low, c3?.high, c3?.low].every(Number.isFinite)) continue
+    const pc2 = bars[i - 3]?.close ?? c1.close
+    const tr2 = pc2 > 0 ? Math.max(c2.high - c2.low, Math.abs(c2.high - pc2), Math.abs(c2.low - pc2)) : 0
+    if (tr2 < avgTr * 1.2) continue // no displacement → no ICT-grade FVG
+    let side: 'bull' | 'bear' | null = null
+    let top = 0
+    let bottom = 0
+    if (c3.low > c1.high) {
+      side = 'bull'
+      top = c3.low
+      bottom = c1.high
+    } else if (c3.high < c1.low) {
+      side = 'bear'
+      top = c1.low
+      bottom = c3.high
+    }
+    if (side == null || top - bottom < avgTr * 0.15) continue
+    const after = bars.slice(i + 1)
+    const wentThrough = side === 'bull' ? after.some((b) => Number.isFinite(b.low) && b.low <= bottom) : after.some((b) => Number.isFinite(b.high) && b.high >= top)
+    const entered = side === 'bull' ? after.some((b) => Number.isFinite(b.low) && b.low < top) : after.some((b) => Number.isFinite(b.high) && b.high > bottom)
+    const fvg: IctFvg = { side, top, bottom, barsAgo: n - 1 - i, status: wentThrough ? 'filled' : entered ? 'mitigated' : 'open' }
+    if (fvg.status !== 'filled') return fvg // freshest usable gap wins
+    if (newestFilled == null && fvg.barsAgo <= 10) newestFilled = fvg
+  }
+  return newestFilled // only fully-rebalanced recent gaps remain — say so
 }
 
 function ema(xs: number[], n: number): number | null {
@@ -438,6 +586,30 @@ export function buildChartSnapshot(
       }
       return { vpPoc: prof.poc, vpVah: prof.vah, vpVal: prof.val, vpPocDistPct: pocDist, vpPos: pos }
     })(),
+    // v2.12.66 — ICT Silver Bullet pack: FVG on the FULL loaded bars + the
+    // live ET clock / SB window state (the time-based half of the strategy)
+    ...(() => {
+      const fvg = detectFvg(bars)
+      const sb = silverBulletContext(Math.floor(Date.now() / 1000))
+      let fvgPos: 'above' | 'inside' | 'below' | null = null
+      if (fvg) {
+        fvgPos = last > fvg.top ? 'above' : last < fvg.bottom ? 'below' : 'inside'
+      }
+      return {
+        fvgSide: fvg?.side ?? null,
+        fvgTop: fvg?.top ?? null,
+        fvgBottom: fvg?.bottom ?? null,
+        fvgBarsAgo: fvg?.barsAgo ?? null,
+        fvgStatus: fvg?.status ?? null,
+        fvgPricePos: fvgPos,
+        etWeekday: sb.weekday,
+        etClock: sb.clock,
+        sbWindow: sb.inWindow,
+        sbMinsLeft: sb.minsLeft,
+        sbNextWindow: sb.nextWindow,
+        sbNextMins: sb.nextMins,
+      }
+    })(),
   }
 }
 
@@ -471,6 +643,9 @@ export function snapshotToText(s: ChartSnapshot): string {
     `VPT (volume profit, money flow): value ${s.vpt == null ? 'n/a' : fmtCompact(s.vpt)} · 5-bar slope ${s.vptSlopePct == null ? 'n/a' : `${s.vptSlopePct >= 0 ? '+' : ''}${n(s.vptSlopePct)}%`}${s.vptDiverge != null ? ` · ${s.vptDiverge === 'bull' ? 'BULLISH divergence — price lower low, flow higher low (selling exhausted)' : 'BEARISH divergence — price higher high, flow lower high (buying exhausted)'}` : ''}`,
     // v2.12.65 — Volume Profile (volume at price over the loaded series)
     `Volume Profile: POC ${n(s.vpPoc, 4)}${s.vpPocDistPct != null ? ` (${n(s.vpPocDistPct)}% away)` : ''} · Value Area 70% ${n(s.vpVal, 4)}–${n(s.vpVah, 4)} · price ${s.vpPos == null ? 'n/a' : s.vpPos.toUpperCase()} the value area — above VA = buyers in control, below VA = sellers in control, inside = balance (POC is the magnet)`,
+    // v2.12.66 — ICT Silver Bullet pack (one compact line; the prompts teach
+    // the raid→MSS→FVG sequence, this line carries the actual numbers)
+    `ICT: ${s.fvgSide == null || s.fvgTop == null || s.fvgBottom == null ? 'no displacement-qualified FVG in last 40 bars' : `FVG ${s.fvgSide === 'bull' ? 'BULL' : 'BEAR'} ${n(s.fvgBottom, 4)}–${n(s.fvgTop, 4)} (CE ${n((s.fvgTop + s.fvgBottom) / 2, 4)}) ${s.fvgStatus ?? 'n/a'}, formed ${s.fvgBarsAgo ?? 'n/a'} bars ago, price ${s.fvgPricePos ?? 'n/a'} it`}${s.priorHigh15 != null || s.priorLow15 != null ? ` · liquidity BSL ${n(s.priorHigh15, 4)}${s.recentHigh5 != null && s.priorHigh15 != null && s.recentHigh5 > s.priorHigh15 ? ' SWEPT' : ''} / SSL ${n(s.priorLow15, 4)}${s.recentLow5 != null && s.priorLow15 != null && s.recentLow5 < s.priorLow15 ? ' SWEPT' : ''}` : ''} · ${s.etWeekday ?? 'n/a'} ${s.etClock ?? 'n/a'} ET · Silver Bullet ${s.sbWindow != null ? `${s.sbWindow === 'london-open' ? '倫敦開盤' : s.sbWindow.toUpperCase()} window ACTIVE (${s.sbMinsLeft ?? 0} min left)` : s.sbNextWindow != null ? `outside — next ${s.sbNextWindow === 'london-open' ? '倫敦開盤' : s.sbNextWindow.toUpperCase()} in ${s.sbNextMins ?? 'n/a'} min` : 'n/a'}`,
   ]
   if (s.htf) {
     lines.push(

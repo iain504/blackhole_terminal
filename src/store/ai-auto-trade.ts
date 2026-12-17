@@ -1,5 +1,15 @@
 // AI 自動交易 (v2.12.57) — strategy-injected adjudication scanner.
 //
+// v2.12.66 — ICT (Inner Circle Trader) Silver Bullet rules join both planning
+// instructions. The snapshot's new 「ICT:」 line (src/lib/ai-trade.ts) carries
+// the grounded numbers — displacement-qualified FVG (side/top/bottom/CE/status),
+// the BSL/SSL liquidity map with SWEPT flags, and the live ET clock vs the
+// three one-hour Silver Bullet windows (倫敦開盤 03:00–04:00 · AM 10:00–11:00 ·
+// PM 14:00–15:00 ET). The prompt teaches the raid→MSS→FVG-retrace sequence and
+// gates it hard: SB uplift (+5 confidence) ONLY inside an ACTIVE window, never
+// cite SB outside it, filled FVGs are dead, premium/discount position
+// discipline rides rangePosPct. Also deduped a duplicated 戰略候選 rule line
+// in the instant-mode instruction.
 // v2.12.57 — the planner no longer invents trades. Every scan first runs the
 // 戰略庫 (src/lib/strategy-library.ts): each ENABLED playbook deterministically
 // pre-screens the snapshot and emits a structure-true candidate (trigger/SL/TP
@@ -629,7 +639,7 @@ function scanInstruction(n: number, minConf: number, minRR: number): string {
     `- 本引擎以勝率優先：無證據的標的判 flat 是正確輸出（寧可錯過、不可做錯），但「寧可錯過」指不降低證據標準，不是把信心一律壓到門檻之下 — 證據充分、風險可控的標的必須給出達標的信心與數字。`,
     `- DATA 區已提供 MACD(12,26,9)、RSI、量能分布（up/down-bar volume、5/20-bar 量能趨勢）、4× 高週期趨勢、最近測試的支撐/阻力（含觸及次數）、52 週區間位置，以及「選股」行（全宇宙篩選排名 · ATR14% 波動 · 量比 · 成交額）— 請一併考慮；高週期與短週期矛盾時誠實反映在 confidence 與 reason；高 ATR 標的的停損距離需按波動放寬，量比爆量代表事件驅動行情、留意假突破。`,
     `- 標的下方如附「戰略候選」，其幾何由終端按戰略庫從市場結構推導（附 edge 與證據）— entry/stop/target 應與你所採候選一致，edge 高且證據 ≥2 類的一側優先；無候選且無明確結構 → flat。`,
-    `- 標的下方如附「戰略候選」，其幾何由終端按戰略庫從市場結構推導（附 edge 與證據）— entry/stop/target 應與你所採候選一致，edge 高且證據 ≥2 類的一側優先；無候選且無明確結構 → flat。`,
+    `- ICT 快照行（「ICT:」附 FVG/BSL/SSL/Silver Bullet 窗口）：SB 窗口 ACTIVE + 流動性掃蕩（SWEPT）+ 同向 open FVG 三者齊備 = 該方向高品質序列（raid → MSS → FVG 回踩）— 該方向 confidence +5；窗口外禁止引用 Silver Bullet；status filled 的 FVG 已失效不可引用；買向進場宜處區間下半（discount）、賣向處上半（premium）。`,
     `- 只能使用 DATA 區的數字，不可杜撰資料；每個標的都要有對應項目。`,
   ].join('\n')
 }
@@ -668,6 +678,8 @@ function scanInstructionAdjudicate(
     `- 趨勢是第一重優勢（M.E.T. Edge 1，Ch.10-17）：標的附「趨勢動能」評級（強勢升/強勢跌/溫和/無趨勢 — 大漲小回·跟進走勢·升量≫跌量·均線排列·高週期同向的解剖結果）。強勢升只做買側、強勢跌只做賣側 — 逆強勢趨勢的候選必須棄用（強勢趨勢回調不破 20MA，逆勢勝率低）；溫和/無趨勢 → 證據門檻更高、傾向 flat。`,
     `- SL 藏匯聚區外側 + 測試衰竭（M.E.T. Edge 2 秘訣1-4）：候選行附建議 SL 位（匯聚區外緣）— 微調 SL 時不得移入區間內側，跌出區間 = 假設失效；「測試×4 已衰竭」標記的位不可再當支撐/阻力依賴（被測試越多次力量越小），帶量穿越衰竭位的突破計劃反而可信。`,
     `- 洗盤與回測是常態，不追價（M.E.T. Edge 2 秘訣4-6）：附「洗盤/假突破」標記的標的 = 刺穿後收回的陷阱 — 反轉側才是優勢側，回測（back test）進場點優先於追第一次刺穿；「整理成熟」標記 = 縮波動量縮，等觸發不追。觸發價距現價 >2% 屬高追（MRNA 教訓：開市價離理想進場 3% 就等盤中回調）— 候選行標「高追 X%」時 confidence 降 10 或改用回調側。`,
+    `- ICT Silver Bullet（時間窗口 × 流動性模型，快照附「ICT:」行）：三個一小時窗口（紐約時間 ET）— 倫敦開盤 03:00–04:00 · AM 10:00–11:00 · PM 14:00–15:00。窗口內標準序列 = 掃蕩流動性（raid — 刺穿 BSL 前高 / SSL 前低獵殺止損）→ 帶位移的 MSS 結構轉移 → 位移留下 FVG → 回踩 FVG 進場（CE = FVG 中點最佳）→ SL 藏 raid 極值外 → TP 到對面流動性池。快照「BSL/SSL SWEPT」+ 同向新鮮 FVG（status open、barsAgo ≤5）+ Silver Bullet 窗口 ACTIVE 三者齊備且同向時，該側 confidence +5（上限 95）並優先立計劃；僅一兩項齊備 = 一般序列，不加分；窗口外一律禁止引用 Silver Bullet 理由（時效性是這策略的一半定義）；週末（Sat/Sun）的美股標的不適用窗口邏輯。`,
+    `- ICT FVG 與位置紀律：FVG 是三根 K 線失衡（快照附 side/top/bottom/CE/status）。同向 open FVG 位於「現價與觸發價之間」（買向：FVG 在現價上方）時，把觸發價微調貼到 FVG 下緣或 CE — 這就是 ICT 的回踩進場，R:R 立即改善；FVG 已在現價下方（買向）代表已被穿越，不得當進場依據；status filled 的 FVG 已失效 — 不可再引用；mitigated 的 FVG 僅在 CE 未破前保留參考。位置紀律（premium/discount）：以近期區間 50% 為均衡 — 買向計劃的觸發區應處區間下半（discount）、賣向處上半（premium）；rangePosPct >90 追多 / <10 追跌 已站錯側 — 降信心或改回調觸發。`,
     `- 均線紀律（M.E.T. EP4）：MA pack 已附 SMA10/20/50/200 + EMA20 與 5 根斜率。均線不可單獨作為進場理由 — 至少再疊 1-2 個其他優勢（測試位/趨勢線/flip 區）；弱勢股跌到 200MA 不是買點（TSLA 教訓），強勢股低量回踩 10/20MA 才是機會（RBLX 教訓）— 「均線支撐/阻力陣列」附語境閘門，「閘門生效」側不得用均線當支撐/阻力依據；SMA20/EMA20 帶 = 可視化支撐/阻力區間（區不是線）；均線被穿越 ≠ 失效，按前文後理判斷。`,
     `- 止損與再進場（M.E.T. EP4）：止損絕不可放在支撐面上（正常回測就會把你洗出）— 有「第二層」標記時 SL 藏第二層外側；第二層同時是跌破第一層後的再進場計劃（OSCR 教訓：錯過突破/被洗出後仍有回測 10/50MA 的第二次機會，不必 FOMO）。每筆計劃的候選行附出場劇本：趁強賣出（到阻力先減持）/ 趁弱賣出（跌破均線才走）/ 混合 — 趨勢 STRONG 用趁弱、環境 hostile 用趁強；獲利達初始風險 4 倍起分批。`,
     `- 利潤軟墊（錦囊一）：[利潤軟墊] 行是本引擎已實現淨利 — 新倉風險應由利潤承擔而非本金；軟墊 ≤ 0 時終端已自動將倉位減半（年初/連虧後保守開局），模型應同步壓低 confidence 與出計劃頻率；順手且軟墊豐厚時才按紀律進取（赢谷輸縮），且進取時也只用利潤冒險。`,
