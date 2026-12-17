@@ -3,12 +3,12 @@
 // base = package.json version · build = git commit count · sha = HEAD.
 export const APP_VERSION = {
   base: '2.12.65',
-  build: 349,
-  sha: 'bf5a4db',
+  build: 351,
+  sha: '4b34fad',
   branch: 'main',
-  commitDate: '2026-12-16T23:35:20Z',
-  full: '2.12.65+349.bf5a4db',
-  display: 'v2.12.65+349',
+  commitDate: '2026-12-17T15:37:01Z',
+  full: '2.12.65+351.4b34fad',
+  display: 'v2.12.65+351',
 } as const
 
 export type AppVersion = typeof APP_VERSION

@@ -33,7 +33,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useToast } from '@/hooks/use-toast'
 import { Slider } from '@/components/ui/slider'
-import { MousePointer2, Minus, ArrowUpDown, TrendingUp, Ruler, Eye, EyeOff, Trash2, ChevronDown, CandlestickChart as CandleIcon, LineChart as LineIcon, BellPlus, Briefcase, Sigma, Square, Type, Sparkles, AlignHorizontalJustifyCenter, Lightbulb, LayoutGrid, Grid3x3, Layers, Tag } from 'lucide-react'
+import { MousePointer2, Minus, ArrowUpDown, TrendingUp, Ruler, Eye, EyeOff, Trash2, ChevronDown, CandlestickChart as CandleIcon, LineChart as LineIcon, BellPlus, Briefcase, Sigma, Square, Type, Sparkles, AlignHorizontalJustifyCenter, Lightbulb, LayoutGrid, Grid3x3, Layers, Tag, Boxes, Wallet, Hourglass } from 'lucide-react'
 import { TaijiSpinner } from '@/components/theme/TaoistLoader'
 import { SymbolSearchDialog } from './SymbolSearchDialog'
 import { TradeTicket, TicketPrefill } from './TradeTicket'
@@ -44,6 +44,7 @@ import { MarketStatusBadge } from './MarketStatusBadge'
 import { useSymbolPositions } from './usePositions'
 import { ExitInfo, PendingOrderInfo, normSym } from './trading-types'
 import { ttLog } from '@/lib/console-log'
+import { detectIctZones, ICT_ZONE_COLORS, ICT_ZONE_DOT, ICT_ZONE_LABELS, type IctZoneKind } from '@/lib/ict-zones'
 import { subscribeStream, StreamTick } from '@/lib/stream-client'
 
 const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]
@@ -396,6 +397,36 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
   useEffect(() => {
     try {
       if (localStorage.getItem('bh-trade-markers') === '0') setTradeMarkersOn(false)
+    } catch { /* ignore */ }
+  }, [])
+
+  // ---- v2.12.67 — ICT zones overlay (FVG / OB / BSL-SSL / PD / OTE / SB) ----
+  // A master toggle + per-kind switches, every choice persisted to
+  // localStorage. Zones are re-detected on each overlay pass straight from
+  // barsRef (pure geometry — see src/lib/ict-zones.ts).
+  const [ictZonesOn, setIctZonesOn] = useState(true)
+  const [ictKindOn, setIctKindOn] = useState<Record<IctZoneKind, boolean>>({ fvg: true, ob: true, liq: true, pd: true, ote: true, sb: true })
+  const ictZonesOnRef = useRef(ictZonesOn)
+  ictZonesOnRef.current = ictZonesOn
+  const ictKindOnRef = useRef(ictKindOn)
+  ictKindOnRef.current = ictKindOn
+  // ---- v2.12.67 — position / pending-order visibility toggles. The trade
+  // lines, zones and chips the assistance layer paints can be switched off;
+  // hit-testing follows the switch so a hidden line is never draggable.
+  const [positionsOn, setPositionsOn] = useState(true)
+  const [pendingsOn, setPendingsOn] = useState(true)
+  const positionsOnRef = useRef(positionsOn)
+  positionsOnRef.current = positionsOn
+  const pendingsOnRef = useRef(pendingsOn)
+  pendingsOnRef.current = pendingsOn
+  // Restore persisted choices (defaults ON; only '0'/false JSON turns off).
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('bh-ict-zones') === '0') setIctZonesOn(false)
+      const kinds = localStorage.getItem('bh-ict-zone-kinds')
+      if (kinds) setIctKindOn((prev) => ({ ...prev, ...(JSON.parse(kinds) as Partial<Record<IctZoneKind, boolean>>) }))
+      if (localStorage.getItem('bh-positions') === '0') setPositionsOn(false)
+      if (localStorage.getItem('bh-pendings') === '0') setPendingsOn(false)
     } catch { /* ignore */ }
   }, [])
 
@@ -808,6 +839,157 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
       }
     }
 
+    // ---- v2.12.67 — ICT zones overlay: FVG / OB / liquidity / premium-
+    // discount / OTE bands + Silver Bullet TIME windows, every zone labeled.
+    // Painted immediately after the ETH wash so candles, drawings and trade
+    // chrome stay on top. Gated by the master toggle + per-kind switches
+    // (refs — fresh on every pass without re-creating this callback).
+    {
+      const chartZone = chartRef.current
+      if (ictZonesOnRef.current && chartZone && barsRef.current.length > 0) {
+        const kinds = ictKindOnRef.current
+        if (kinds.fvg || kinds.ob || kinds.liq || kinds.pd || kinds.ote || kinds.sb) {
+          try {
+            const zones = detectIctZones(barsRef.current, TIMEFRAMES[tf].seconds, kinds)
+            if (zones.length > 0) {
+              let paneH = h
+              try {
+                const ps = chartZone.paneSize()
+                if (ps && ps.height > 0) paneH = ps.height
+              } catch { /* fallback: full container height */ }
+              const volTop = indStripsRef.current ? indStripsRef.current.vol.top * paneH : paneH
+              let axisW = 0
+              try { axisW = chartZone.priceScale('right').width() } catch { /* disposed */ }
+              const xR = w - axisW - 2
+              ctx.save()
+              ctx.beginPath()
+              ctx.rect(0, 0, w, volTop)
+              ctx.clip()
+              ctx.textAlign = 'right'
+              ctx.textBaseline = 'middle'
+              // right-aligned label with a dark halo — readable over bars and
+              // the Volume Profile histogram alike
+              const halo = (txt: string, color: string, y: number) => {
+                if (y < 9 || y > volTop - 9) return
+                ctx.font = '600 9px ui-monospace, monospace'
+                ctx.lineWidth = 3
+                ctx.strokeStyle = 'rgba(9,9,11,0.85)'
+                ctx.strokeText(txt, xR - 4, Math.round(y) + 0.5)
+                ctx.fillStyle = color
+                ctx.fillText(txt, xR - 4, Math.round(y) + 0.5)
+              }
+              const chipCentered = (txt: string, color: string, x1: number, x2: number, y: number) => {
+                if (x2 - x1 < 46 || y < 10 || y > volTop - 10) return
+                ctx.font = '600 9px ui-monospace, monospace'
+                const tw = ctx.measureText(txt).width + 10
+                const cx = (x1 + x2) / 2
+                ctx.fillStyle = 'rgba(9,9,11,0.75)'
+                ctx.strokeStyle = color
+                ctx.lineWidth = 1
+                ctx.beginPath()
+                ctx.roundRect(cx - tw / 2, y - 8, tw, 16, 3)
+                ctx.fill()
+                ctx.stroke()
+                ctx.fillStyle = color
+                ctx.textAlign = 'center'
+                ctx.fillText(txt, cx, y + 0.5)
+                ctx.textAlign = 'right'
+              }
+              for (const z of zones) {
+                const c = ICT_ZONE_COLORS[z.kind][z.side]
+                // xOf() EXTRAPOLATES beyond the last bar (see its bracket logic)
+                // — a live in-progress SB window's end time lies in the future,
+                // where timeToCoordinate() returns null and the band used to
+                // vanish. Clamp a null start (off-screen left) to the edge.
+                const xAraw = xOf(z.startTime)
+                const x0 = xAraw == null ? 0 : Math.max(0, xAraw)
+                if (z.kind === 'sb') {
+                  // TIME band: vertical wash across the price pane + top chip
+                  const xBr = z.endTime != null ? xOf(z.endTime) : null
+                  if (xBr == null) continue
+                  const bx1 = Math.min(x0, xBr)
+                  const bx2 = Math.max(x0, xBr)
+                  if (bx2 < 0 || bx1 > xR) continue
+                  const tint = z.label === 'SB LDN' ? 'rgba(251,191,36,0.07)' : z.label === 'SB AM' ? 'rgba(16,185,129,0.07)' : 'rgba(167,139,250,0.08)'
+                  const topInk = z.label === 'SB LDN' ? 'rgba(251,191,36,0.55)' : z.label === 'SB AM' ? 'rgba(16,185,129,0.55)' : 'rgba(167,139,250,0.6)'
+                  ctx.fillStyle = tint
+                  ctx.fillRect(bx1, 0, bx2 - bx1, volTop)
+                  // top stripe: narrow bands (zoomed-out intraday) stay visible
+                  ctx.fillStyle = topInk
+                  ctx.fillRect(bx1, 0, bx2 - bx1, 2)
+                  chipCentered(z.label, z.label === 'SB LDN' ? '#fbbf24' : z.label === 'SB AM' ? '#34d399' : '#c4b5fd', bx1, bx2, 14)
+                  continue
+                }
+                const yt = yOf(z.top)
+                const yb = yOf(z.bottom)
+                if (yt == null || yb == null) continue
+                const y0 = Math.min(yt, yb)
+                const y1 = Math.max(yt, yb)
+                if (y1 < 0 || y0 > volTop) continue
+                if (z.kind === 'liq') {
+                  // liquidity pool: dashed level + soft band, label above it
+                  const yMid = Math.round((y0 + y1) / 2)
+                  ctx.save()
+                  ctx.setLineDash([6, 4])
+                  ctx.strokeStyle = c.border
+                  ctx.lineWidth = 1
+                  ctx.beginPath()
+                  ctx.moveTo(x0, yMid + 0.5)
+                  ctx.lineTo(xR, yMid + 0.5)
+                  ctx.stroke()
+                  ctx.setLineDash([])
+                  ctx.restore()
+                  ctx.fillStyle = c.fill
+                  ctx.fillRect(x0, y0, xR - x0, Math.max(1, y1 - y0))
+                  halo(z.label, c.text, y0 - 7)
+                  continue
+                }
+                if (z.kind === 'pd' && z.side === 'neutral') {
+                  // EQ 50% — dashed amber level + label above the line
+                  ctx.save()
+                  ctx.setLineDash([2, 4])
+                  ctx.strokeStyle = c.border
+                  ctx.lineWidth = 1
+                  ctx.beginPath()
+                  ctx.moveTo(x0, Math.round(y0) + 0.5)
+                  ctx.lineTo(xR, Math.round(y0) + 0.5)
+                  ctx.stroke()
+                  ctx.setLineDash([])
+                  ctx.restore()
+                  halo(z.label, c.text, y0 - 8)
+                  continue
+                }
+                // banded zone (fvg / ob / pd premium-discount / ote)
+                ctx.fillStyle = c.fill
+                ctx.fillRect(x0, y0, xR - x0, Math.max(1, y1 - y0))
+                if (y1 - y0 > 2) {
+                  ctx.strokeStyle = c.border
+                  ctx.lineWidth = 1
+                  ctx.strokeRect(x0 + 0.5, Math.round(y0) + 0.5, xR - x0 - 1, Math.max(1, Math.round(y1 - y0)))
+                }
+                if (z.kind === 'fvg') {
+                  // CE (consequent encroachment) — the gap's 50% level
+                  const yCe = Math.round((y0 + y1) / 2)
+                  ctx.save()
+                  ctx.setLineDash([2, 3])
+                  ctx.strokeStyle = c.border
+                  ctx.globalAlpha = 0.7
+                  ctx.beginPath()
+                  ctx.moveTo(x0, yCe + 0.5)
+                  ctx.lineTo(xR, yCe + 0.5)
+                  ctx.stroke()
+                  ctx.setLineDash([])
+                  ctx.restore()
+                }
+                halo(z.label, c.text, (y0 + y1) / 2)
+              }
+              ctx.restore()
+            }
+          } catch { /* chart disposed mid-pass */ }
+        }
+      }
+    }
+
     const st = useTerminal.getState()
     const ds = st.drawingsBySymbol[symbol] || []
     // indicator alarms (RSI/MACD) have no price level — they live in the
@@ -1099,10 +1281,13 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     // ---- trade zones + position / pending-order lines (trade assistance) ----
     // Zones (entry↔TP green / entry↔SL red, 50% translucent) paint FIRST so
     // every line and chip renders on top of them.
+    // v2.12.67 — the whole block is gated by the positions / pendings
+    // visibility toggles (refs): hidden ⇒ nothing painted AND (see hitTest)
+    // nothing hittable.
     const posBundle = posRef.current
-    const myPos = posBundle?.positions.find((p) => normSym(p.symbol) === normSym(symbol))
-    const myExits = posBundle?.exits[normSym(symbol)]
-    const pendings = (posBundle?.pending || []).filter((p) => normSym(p.symbol) === normSym(symbol) && p.limitPrice != null)
+    const myPos = positionsOnRef.current ? posBundle?.positions.find((p) => normSym(p.symbol) === normSym(symbol)) : undefined
+    const myExits = positionsOnRef.current ? posBundle?.exits[normSym(symbol)] : undefined
+    const pendings = pendingsOnRef.current ? (posBundle?.pending || []).filter((p) => normSym(p.symbol) === normSym(symbol) && p.limitPrice != null) : []
     const TP_ZONE = 'rgba(34,197,94,0.5)' // transparent green 50% (user spec)
     const SL_ZONE = 'rgba(244,63,94,0.5)' // transparent red 50% (user spec)
     const drawZone = (priceA: number, priceB: number, color: string) => {
@@ -1928,7 +2113,9 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
   // redraw when relevant state changes
   useEffect(() => {
     scheduleRedraw()
-  }, [drawings, symbolAlerts, showDrawings, drawingTool, activeColor, posData.data, scheduleRedraw])
+    // v2.12.67 — the ICT-zones / positions / pendings toggles repaint the
+    // overlay immediately when flipped
+  }, [drawings, symbolAlerts, showDrawings, drawingTool, activeColor, posData.data, scheduleRedraw, ictZonesOn, ictKindOn, positionsOn, pendingsOn])
 
   // CRITICAL: redraw the overlay whenever the container resizes. Panel splits,
   // window resizes and sidebar changes alter the pane height -> lightweight-charts
@@ -1963,10 +2150,12 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
     const als = st.alerts.filter((a) => a.symbol === symbol && a.status !== 'triggered' && (a.kind ?? 'price') === 'price')
 
     // trade lines take priority (pending orders / position entry / SL / TP)
+    // v2.12.67 — gated by the visibility toggles: a hidden line is not drawn,
+    // so it must not be hittable either (refs keep this callback stable).
     const posBundle = posRef.current
-    const myPos = posBundle?.positions.find((p) => normSym(p.symbol) === normSym(symbol))
-    const myExits = posBundle?.exits[normSym(symbol)]
-    const pendings = (posBundle?.pending || []).filter((pp) => normSym(pp.symbol) === normSym(symbol) && pp.limitPrice != null)
+    const myPos = positionsOnRef.current ? posBundle?.positions.find((p) => normSym(p.symbol) === normSym(symbol)) : undefined
+    const myExits = positionsOnRef.current ? posBundle?.exits[normSym(symbol)] : undefined
+    const pendings = pendingsOnRef.current ? (posBundle?.pending || []).filter((pp) => normSym(pp.symbol) === normSym(symbol) && pp.limitPrice != null) : []
     for (const p of pendings) {
       const yE = yOf(p.limitPrice!)
       if (yE != null && Math.abs(y - yE) < 7 * tolMul) {
@@ -4953,6 +5142,100 @@ export function ChartPanel({ symbol, timeframe: tf, onSymbolChange, onTimeframeC
         >
           <Tag className="h-3.5 w-3.5" />
         </button>
+        {/* v2.12.67 — current position visibility toggle: entry line, POS chip,
+            [+TP]/[+SL] ghost chips and the entry↔TP/SL zones. Persists. */}
+        <button
+          title="Show current position on chart"
+          aria-label="Show current position on chart"
+          aria-pressed={positionsOn}
+          onClick={() =>
+            setPositionsOn((v) => {
+              try { localStorage.setItem('bh-positions', v ? '0' : '1') } catch { /* ignore */ }
+              return !v
+            })
+          }
+          className={cn(
+            'flex h-7 w-7 items-center justify-center rounded-md transition-colors',
+            positionsOn ? 'bg-emerald-500/25 text-emerald-400' : 'text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100',
+          )}
+        >
+          <Wallet className="h-3.5 w-3.5" />
+        </button>
+        {/* v2.12.67 — pending-order visibility toggle: entry lines, BUY/SELL
+            chips and the planned TP/SL legs. Persists. */}
+        <button
+          title="Show pending orders on chart"
+          aria-label="Show pending orders on chart"
+          aria-pressed={pendingsOn}
+          onClick={() =>
+            setPendingsOn((v) => {
+              try { localStorage.setItem('bh-pendings', v ? '0' : '1') } catch { /* ignore */ }
+              return !v
+            })
+          }
+          className={cn(
+            'flex h-7 w-7 items-center justify-center rounded-md transition-colors',
+            pendingsOn ? 'bg-amber-500/25 text-amber-400' : 'text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100',
+          )}
+        >
+          <Hourglass className="h-3.5 w-3.5" />
+        </button>
+        {/* v2.12.67 — ICT zones popover: master switch + per-kind switches
+            (FVG / OB / BSL-SSL / premium-discount / OTE / Silver Bullet).
+            Each zone renders on the price pane with its own label. */}
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              title="ICT zones — FVG / OB / liquidity / premium-discount / OTE / Silver Bullet windows"
+              aria-label="ICT zones settings"
+              aria-pressed={ictZonesOn}
+              className={cn(
+                'flex h-7 w-7 items-center justify-center rounded-md transition-colors',
+                ictZonesOn ? 'bg-violet-500/25 text-violet-400' : 'text-zinc-300 hover:bg-violet-500/15 hover:text-violet-400',
+              )}
+            >
+              <Boxes className="h-3.5 w-3.5" />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="start" sideOffset={6} className="w-[272px] border-zinc-800 bg-zinc-950/95 p-3 text-xs text-zinc-200 backdrop-blur-sm">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium">ICT zones</span>
+              <Switch
+                checked={ictZonesOn}
+                onCheckedChange={(v) => {
+                  try { localStorage.setItem('bh-ict-zones', v ? '1' : '0') } catch { /* ignore */ }
+                  setIctZonesOn(v)
+                }}
+                aria-label="Show ICT zones"
+              />
+            </div>
+            <p className="mt-1 text-[10px] leading-4 text-zinc-500">
+              Inner Circle Trader overlays drawn on the price pane from the loaded bars — zones extend right, Silver Bullet bands are the ET time windows.
+            </p>
+            <div className="mt-2 space-y-1">
+              {(Object.keys(ICT_ZONE_LABELS) as IctZoneKind[]).map((k) => (
+                <div key={k} className="flex items-center justify-between gap-2 py-0.5">
+                  <span className="flex min-w-0 items-center gap-2 text-[11px] text-zinc-300">
+                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: ICT_ZONE_DOT[k] }} aria-hidden />
+                    <span className="truncate" title={ICT_ZONE_LABELS[k]}>{ICT_ZONE_LABELS[k]}</span>
+                  </span>
+                  <Switch
+                    checked={ictKindOn[k]}
+                    disabled={!ictZonesOn}
+                    onCheckedChange={(v) =>
+                      setIctKindOn((prev) => {
+                        const next = { ...prev, [k]: v }
+                        try { localStorage.setItem('bh-ict-zone-kinds', JSON.stringify(next)) } catch { /* ignore */ }
+                        return next
+                      })
+                    }
+                    aria-label={`Show ${ICT_ZONE_LABELS[k]}`}
+                  />
+                </div>
+              ))}
+            </div>
+          </PopoverContent>
+        </Popover>
         {/* Task 10-l — grid-area band settings: on/off + transparency slider
             (default 80% transparent). Lives next to the overlay toggle. */}
         <Popover>
