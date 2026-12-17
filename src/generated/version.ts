@@ -4,10 +4,10 @@
 export const APP_VERSION = {
   base: '2.12.65',
   build: 351,
-  sha: '4b34fad',
+  sha: '857bc63',
   branch: 'main',
-  commitDate: '2026-12-17T15:37:01Z',
-  full: '2.12.65+351.4b34fad',
+  commitDate: '2026-12-18T00:29:56Z',
+  full: '2.12.65+351.857bc63',
   display: 'v2.12.65+351',
 } as const
 
