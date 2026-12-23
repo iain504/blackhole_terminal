@@ -8,13 +8,21 @@ import { hasAlpacaKeys } from '@/lib/alpaca'
 import { getAccount, resolveTradeMode } from '@/lib/trading'
 import { ALGO_MAX_DAYS } from '@/lib/algo-strategies'
 import { fetchBacktestBars } from '@/lib/backtest-history'
+import { laneConfigured } from '@/lib/llm'
 import { validateGridConfig, startGridTrade, findConflictingGrid } from '@/lib/grid-engine'
 import {
   analyzeGridForSymbol, isGridAutoPreset, AUTO_PRESETS,
   type GridAutoDecision, type GridAutoPreset, type GridAutoSizing,
 } from '@/lib/grid-auto'
+import {
+  analyzeGridForSymbolAi, evaluateAiConfig, AI_AUTO_MAX_SYMBOLS,
+  type AiAutoConfig,
+} from '@/lib/grid-auto-ai'
 
 export const dynamic = 'force-dynamic'
+// v2.12.70 — the AI engine makes ONE lane call per symbol (≤ AI_AUTO_MAX_SYMBOLS
+// per scan); keep the same headroom class as the ai-advice route.
+export const maxDuration = 300
 
 // Task 89 — throttle for the GridAutoRun retention pruner (see POST below)
 let lastAutoRunPruneAt = 0
@@ -62,6 +70,13 @@ interface GridAutoBody {
   start?: boolean
   /** when starting: restrict to these symbols (subset of the accepted) */
   selected?: string[]
+  /** v2.12.70 — use the user's AI lane to propose each symbol's grid (the
+   *  sizing + guard preset stay the user's; the AI only shapes the grid) */
+  useAi?: boolean
+  /** v2.12.70 — START mode with AI: the scanned AI configs the user reviewed,
+   *  keyed by symbol. Re-validated + re-simulated + re-laddered server-side
+   *  (nothing from the client is trusted) and NO second LLM round is burned. */
+  aiPlans?: Record<string, AiAutoConfig>
 }
 
 const bad = (error: string) => NextResponse.json({ error }, { status: 400 })
@@ -110,6 +125,26 @@ export async function POST(req: NextRequest) {
       .filter((s) => symbolSchema.safeParse(s).success)
       .slice(0, MAX_SYMBOLS)
     if (symbols.length === 0) return bad('No valid symbols to scan — pick a watchlist with symbols or pass symbols[]')
+
+    // ---- v2.12.70 — the optional AI engine ----
+    // One lane call per symbol: cap the universe honestly (the response says
+    // so) and refuse up-front when nothing is configured (the dialog toggles
+    // the engine deliberately — a silent sweep fallback would lie).
+    const useAi = body?.useAi === true
+    let aiNote: string | null = null
+    if (useAi) {
+      if (!(await laneConfigured(user.id))) {
+        return bad('No AI lane configured — add your model in Settings → AI Agent API, or scan without AI')
+      }
+      if (symbols.length > AI_AUTO_MAX_SYMBOLS) {
+        aiNote = `AI scan covers the first ${AI_AUTO_MAX_SYMBOLS} of ${symbols.length} symbols (one AI call each) — the rest were not scanned`
+        symbols = symbols.slice(0, AI_AUTO_MAX_SYMBOLS)
+      }
+    }
+    // START with AI: the reviewed AI configs (re-validated server-side below)
+    const aiPlans = useAi && body?.aiPlans && typeof body.aiPlans === 'object' && !Array.isArray(body.aiPlans)
+      ? (body.aiPlans as Record<string, AiAutoConfig>)
+      : null
 
     // ---- shared sizing/settings validation ----
     const sizingMode = body?.sizing === 'equityPct' ? 'equityPct' : 'fixed'
@@ -172,14 +207,43 @@ export async function POST(req: NextRequest) {
           results.push({ symbol, decision: 'skip', reason: hist.error ?? 'History unavailable', details: [], plan: null })
           continue
         }
-        const d = analyzeGridForSymbol({
-          symbol,
-          bars: hist.bars,
-          windowDays: days,
-          sizing,
-          preset,
-          maxEndDays,
-        })
+        if (useAi && aiPlans && mode === 'start') {
+          // START reuse: judge the REVIEWED AI config — re-validated,
+          // re-simulated, re-laddered server-side; zero LLM calls. A config
+          // that no longer fits (price moved out of the sanity window) falls
+          // back to the deterministic sweep row honestly.
+          const reviewed = aiPlans[symbol]
+          if (reviewed) {
+            const ev = evaluateAiConfig({
+              symbol,
+              bars: hist.bars,
+              windowDays: days,
+              config: reviewed,
+              sizing,
+              preset,
+              maxEndDays,
+            })
+            if (ev) {
+              results.push({ ...ev, source: 'ai', aiNote: 're-validated from the scanned AI proposal you reviewed' })
+              continue
+            }
+            results.push({
+              ...analyzeGridForSymbol({ symbol, bars: hist.bars, windowDays: days, sizing, preset, maxEndDays }),
+              aiNote: 'the scanned AI proposal no longer fits the current price — deterministic sweep used',
+            })
+            continue
+          }
+          // no reviewed config for this symbol (e.g. a direct API call) —
+          // honest deterministic row, never a silent AI-shaped start
+          results.push({
+            ...analyzeGridForSymbol({ symbol, bars: hist.bars, windowDays: days, sizing, preset, maxEndDays }),
+            aiNote: 'started without a reviewed AI proposal — deterministic sweep used',
+          })
+          continue
+        }
+        const d = useAi
+          ? await analyzeGridForSymbolAi({ symbol, bars: hist.bars, windowDays: days, sizing, preset, maxEndDays, userId: user.id })
+          : analyzeGridForSymbol({ symbol, bars: hist.bars, windowDays: days, sizing, preset, maxEndDays })
         results.push(d)
       } catch (e) {
         results.push({
@@ -338,6 +402,8 @@ export async function POST(req: NextRequest) {
       maxEndDays,
       days,
       timeframe,
+      useAi,
+      aiNote,
       results,
       started: startedCount,
       skipped: skippedCount,

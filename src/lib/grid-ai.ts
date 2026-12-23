@@ -224,7 +224,7 @@ function repairTruncatedJson(s: string): string {
  * `truncated` flag is true ONLY when the repair path was used — a clean parse
  * (complete JSON, possibly with trailing prose) reports false.
  */
-function extractJson(text: string): { obj: Record<string, unknown>; truncated: boolean } | null {
+export function extractJson(text: string): { obj: Record<string, unknown>; truncated: boolean } | null {
   const cleaned = text.replace(/```(?:json)?/gi, '').trim()
   const start = cleaned.indexOf('{')
   if (start < 0) return null

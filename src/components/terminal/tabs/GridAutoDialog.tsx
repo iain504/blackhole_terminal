@@ -10,7 +10,7 @@
 // a $400 stock than a $4 stock). The report shows the resolved qty + the
 // money behind per symbol; the start batch is capped at 100% of equity.
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Play, ScanSearch, Sparkles, Info, CircleAlert, History } from 'lucide-react'
+import { Play, ScanSearch, Sparkles, Info, CircleAlert, History, Bot, TriangleAlert } from 'lucide-react'
 import { TaijiSpinner } from '@/components/theme/TaoistLoader'
 import { useShallow } from 'zustand/react/shallow'
 import { useTerminal } from '@/store/terminal'
@@ -74,6 +74,13 @@ interface AutoResult {
   plan: AutoPlan | null
   gridId?: string
   error?: string
+  /** v2.12.70 — 'ai' = the config came from the user's AI lane */
+  source?: 'ai' | 'optimizer'
+  /** honest fallback/limit note (AI unusable, salvage, symbol cap…) */
+  aiNote?: string | null
+  /** the model's why + risks — shown under the decision reason */
+  aiRationale?: string | null
+  aiRisks?: string | null
 }
 
 interface AutoResponse {
@@ -88,6 +95,10 @@ interface AutoResponse {
   maxEndDays: number
   days: number
   timeframe: string
+  /** v2.12.70 — the AI engine was requested for this run */
+  useAi?: boolean
+  /** run-level honest note (e.g. the AI scan's symbol cap) */
+  aiNote?: string | null
   results: AutoResult[]
   started: number
   skipped: number
@@ -144,6 +155,11 @@ export default function GridAutoDialog({
   const [preset, setPreset] = useState<string>('balanced')
   const [endDays, setEndDays] = useState('30')
   const [windowDays, setWindowDays] = useState('60')
+  // v2.12.70 — the OPTIONAL AI engine: when on, each symbol's grid is proposed
+  // by the user's AI lane (chart study + HTF) instead of the deterministic
+  // sweep. Sizing + the guard preset stay the user's either way — the model
+  // only shapes the grid, and the same engine-parity ladder still vetoes it.
+  const [useAi, setUseAi] = useState(false)
 
   const [scanning, setScanning] = useState(false)
   const [starting, setStarting] = useState(false)
@@ -204,6 +220,7 @@ export default function GridAutoDialog({
           preset,
           maxEndDays: Math.round(Number(endDays) || 30),
           days: Math.round(Number(windowDays) || 60),
+          useAi,
           start: false,
         }),
       })
@@ -233,6 +250,19 @@ export default function GridAutoDialog({
     if (startableCount === 0 || !report) return
     setStarting(true)
     try {
+      // AI engine: START reuses the REVIEWED AI configs so what the user read
+      // is exactly what gets validated + started (the server re-validates and
+      // re-simulates them — no second LLM round is burned).
+      const aiPlans = useAi
+        ? Object.fromEntries(
+            report.results
+              .filter((r): r is AutoResult & { plan: AutoPlan } => r.source === 'ai' && r.plan != null)
+              .map((r) => [
+                r.symbol,
+                { lowerPrice: r.plan.lowerPrice, upperPrice: r.plan.upperPrice, gridCount: r.plan.gridCount, spacing: r.plan.spacing },
+              ]),
+          )
+        : undefined
       const res = await fetch('/api/grid/auto', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -243,6 +273,8 @@ export default function GridAutoDialog({
           preset,
           maxEndDays: Math.round(Number(endDays) || 30),
           days: Math.round(Number(windowDays) || 60),
+          useAi,
+          ...(aiPlans && Object.keys(aiPlans).length > 0 ? { aiPlans } : {}),
           start: true,
           selected: [...selected],
         }),
@@ -394,6 +426,36 @@ export default function GridAutoDialog({
               />
             </div>
           </div>
+          {/* v2.12.70 — the OPTIONAL AI engine: Sweep (deterministic, default)
+              vs AI model (the user's configured lane proposes each grid). */}
+          <div className="col-span-2 space-y-1.5 sm:col-span-1">
+            <Label className="text-[11px] text-zinc-400">Analyzer</Label>
+            <div className="flex overflow-hidden rounded border border-zinc-800" role="group" aria-label="Grid analysis engine">
+              <button
+                type="button"
+                onClick={() => setUseAi(false)}
+                aria-pressed={!useAi}
+                className={cn(
+                  'flex-1 px-1.5 py-1 text-[10px] font-medium transition-colors',
+                  !useAi ? 'bg-emerald-600 text-white' : 'bg-zinc-900 text-zinc-500 hover:text-zinc-300',
+                )}
+              >
+                Sweep
+              </button>
+              <button
+                type="button"
+                onClick={() => setUseAi(true)}
+                aria-pressed={useAi}
+                className={cn(
+                  'flex flex-1 items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-medium transition-colors',
+                  useAi ? 'bg-violet-600 text-white' : 'bg-zinc-900 text-zinc-500 hover:text-zinc-300',
+                )}
+              >
+                <Bot className="h-3 w-3" aria-hidden />
+                AI model
+              </button>
+            </div>
+          </div>
         </div>
 
         <p className="text-[10px] leading-snug text-zinc-600">
@@ -401,6 +463,16 @@ export default function GridAutoDialog({
             ? '% of equity gives EVERY symbol\u2019s grid the same dollar allocation — the qty per level is derived per symbol (TSLA vs ECHO end up with the same money behind). Needs Alpaca keys; expensive stocks are skipped honestly when the budget can\u2019t fund 1 whole share per level. The batch never deploys more than 100% of equity.'
             : 'Fixed qty uses the SAME quantity per level on every symbol — the money behind a full grid scales with the share price (a $400 stock carries ~100\u00d7 more than a $4 stock).'}
         </p>
+
+        {useAi && (
+          <p className="text-[10px] leading-snug text-violet-300/90">
+            AI model mode — one AI call per symbol (first 8 symbols of the list). The model reads the chart study
+            (indicators + higher-timeframe structure) and proposes each grid&apos;s range, levels and spacing; YOUR
+            sizing and the guard preset stay fixed — qty derives from your allocation, SL/TP come verbatim from the
+            preset, and the same engine-parity backtest + decision ladder still vetoes weak setups. Falls back to the
+            sweep honestly when the model declines. Needs Settings → AI Agent API.
+          </p>
+        )}
 
         <div className="flex items-center gap-2">
           <Button
@@ -415,6 +487,7 @@ export default function GridAutoDialog({
           {report && (
             <span className="text-[11px] text-zinc-500">
               {report.days}d {report.timeframe} window · {report.presetLabel} · ends after {report.maxEndDays}d
+              {report.useAi && <span className="text-violet-300"> · AI model</span>}
               {report.sizing?.mode === 'equityPct' && (
                 <> · {report.sizing.pct}% of ${report.sizing.equity.toLocaleString('en-US')} equity/grid</>
               )}
@@ -424,6 +497,12 @@ export default function GridAutoDialog({
             </span>
           )}
         </div>
+        {report?.aiNote && (
+          <p className="flex items-start gap-1 text-[10px] leading-snug text-amber-400/90">
+            <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+            {report.aiNote}
+          </p>
+        )}
         {report && report.sizing?.mode === 'equityPct' && (
           <p className="text-[10px] tabular-nums text-zinc-500">
             Planned deployment: <span className="font-medium text-zinc-300">${report.plannedDeployment.toLocaleString('en-US')}</span>
@@ -482,6 +561,16 @@ export default function GridAutoDialog({
                         score {r.plan.backtest.score}
                       </Badge>
                     )}
+                    {r.source === 'ai' && (
+                      <Badge variant="outline" className="border-violet-500/50 text-[10px] text-violet-300">
+                        <Bot className="mr-1 h-2.5 w-2.5" aria-hidden />AI proposal
+                      </Badge>
+                    )}
+                    {r.source !== 'ai' && r.aiNote && (
+                      <Badge variant="outline" className="border-amber-500/50 text-[10px] text-amber-300">
+                        sweep fallback
+                      </Badge>
+                    )}
                     {r.plan && (
                       <span className="text-[11px] tabular-nums text-zinc-500">
                         {fmtPrice(r.plan.lowerPrice)}–{fmtPrice(r.plan.upperPrice)} · {r.plan.gridCount} lvl · qty {r.plan.qtyPerGrid}/grid
@@ -495,6 +584,21 @@ export default function GridAutoDialog({
                   <p className={cn('mt-1.5 text-[11px] leading-snug', r.error ? 'text-rose-400' : isStart ? 'text-zinc-300' : 'text-zinc-400')}>
                     {r.reason}
                   </p>
+                  {r.aiRationale && (
+                    <p className="mt-1 flex items-start gap-1 text-[10px] leading-snug text-violet-300/90">
+                      <Bot className="mt-0.5 h-2.5 w-2.5 shrink-0" aria-hidden />
+                      {r.aiRationale}
+                    </p>
+                  )}
+                  {r.aiRisks && (
+                    <p className="mt-1 flex items-start gap-1 text-[10px] leading-snug text-amber-400/90">
+                      <TriangleAlert className="mt-0.5 h-2.5 w-2.5 shrink-0" aria-hidden />
+                      {r.aiRisks}
+                    </p>
+                  )}
+                  {r.aiNote && (
+                    <p className="mt-1 text-[10px] leading-snug text-zinc-500">{r.aiNote}</p>
+                  )}
                   {r.details.length > 0 && (
                     <ul className="mt-1 space-y-0.5 text-[10px] leading-snug text-zinc-600">
                       {r.details.map((d, i) => (

@@ -78,7 +78,9 @@ export interface GridAutoPlan {
   lowerPrice: number
   upperPrice: number
   gridCount: number
-  spacing: 'arithmetic'
+  /** v2.12.70 — widened to geometric: the AI engine may propose it (the
+   *  deterministic sweep stays arithmetic-only) */
+  spacing: 'arithmetic' | 'geometric'
   direction: 'both'
   /** RESOLVED qty per level for THIS symbol (equityPct mode derives it) */
   qtyPerGrid: number
@@ -128,6 +130,17 @@ export interface GridAutoDecision {
   /** the chosen/swept setup — present whenever the sweep found a best config
    * (even for skips, so the user sees WHAT would have run) */
   plan: GridAutoPlan | null
+  /** v2.12.70 — 'ai' = the config came from the user's AI lane; absent or
+   *  'optimizer' = the deterministic sweep (old persisted rows read back as
+   *  the sweep path, which they were) */
+  source?: 'ai' | 'optimizer'
+  /** honest note when the AI lane was asked but its answer was unusable, out
+   *  of the sanity window, or salvaged from a token-cap cut */
+  aiNote?: string | null
+  /** the model's WHY — shown in the report row under the decision reason */
+  aiRationale?: string | null
+  /** the model's risks / invalidation levels */
+  aiRisks?: string | null
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100
@@ -141,7 +154,9 @@ const moneyBehindOf = (qty: number, center: number, count: number) => round2(qty
 export const CRYPTO_MIN_NOTIONAL = 1
 const pct = (n: number) => `${n > 0 ? '+' : ''}${n.toFixed(1)}%`
 
-function regimeMetrics(bars: Bar[], center: number): { trendPct: number; rangePct: number; crossovers: number } {
+/** Window regime evidence over the fetched bars — exported for the AI engine
+ *  (grid-auto-ai.ts) which applies the SAME ladder. */
+export function regimeMetrics(bars: Bar[], center: number): { trendPct: number; rangePct: number; crossovers: number } {
   const first = bars[0]?.close
   const last = bars[bars.length - 1]?.close
   const trendPct = Number.isFinite(first) && first > 0 && Number.isFinite(last) ? ((last - first) / first) * 100 : 0
@@ -160,34 +175,52 @@ function regimeMetrics(bars: Bar[], center: number): { trendPct: number; rangePc
   return { trendPct: round2(trendPct), rangePct: round2(rangePct), crossovers }
 }
 
-function planFromBest(best: GridOptCandidate, opts: {
-  symbol: string
-  center: number
-  windowDays: number
-  bars: number
-  qtyPerGrid: number
-  preset: GridAutoPreset
-  maxEndDays: number
-  metrics: { trendPct: number; rangePct: number; crossovers: number }
-  /** the sizing context the qty was resolved from (undefined = legacy fixed) */
-  sizing?: GridAutoSizing
-}): GridAutoPlan {
+/** v2.12.70 — generalized plan builder: BOTH engines (the deterministic sweep
+ *  winner and the AI-proposed config) build their plan through this — preset
+ *  guards, moneyBehind and the sizing provenance are IDENTICAL either way.
+ *  `config` is the grid shape; `stats` is its engine-parity backtest (already
+ *  rescaled to the resolved qty when needed). */
+export function planFromConfig(
+  config: { lowerPrice: number; upperPrice: number; gridCount: number; spacing: 'arithmetic' | 'geometric' },
+  stats: {
+    totalPnl: number
+    realizedPnl: number
+    openPnl: number
+    maxDrawdown: number
+    fillsCount: number
+    openLots: number
+    winRate: number
+    score: number
+  },
+  opts: {
+    symbol: string
+    center: number
+    windowDays: number
+    bars: number
+    qtyPerGrid: number
+    preset: GridAutoPreset
+    maxEndDays: number
+    metrics: { trendPct: number; rangePct: number; crossovers: number }
+    /** the sizing context the qty was resolved from (undefined = legacy fixed) */
+    sizing?: GridAutoSizing
+  },
+): GridAutoPlan {
   const p = AUTO_PRESETS[opts.preset]
   const pctSizing = opts.sizing?.mode === 'equityPct' ? opts.sizing : null
   return {
     center: opts.center,
     windowDays: opts.windowDays,
     bars: opts.bars,
-    lowerPrice: best.lowerPrice,
-    upperPrice: best.upperPrice,
-    gridCount: best.gridCount,
-    spacing: 'arithmetic',
+    lowerPrice: config.lowerPrice,
+    upperPrice: config.upperPrice,
+    gridCount: config.gridCount,
+    spacing: config.spacing,
     direction: 'both',
     qtyPerGrid: opts.qtyPerGrid,
     maxSLPct: p.maxSLPct,
     maxTPPct: p.maxTPPct,
-    slTriggerApprox: round2(best.lowerPrice * (1 - p.maxSLPct / 100)),
-    tpTriggerApprox: round2(best.upperPrice * (1 + p.maxTPPct / 100)),
+    slTriggerApprox: round2(config.lowerPrice * (1 - p.maxSLPct / 100)),
+    tpTriggerApprox: round2(config.upperPrice * (1 + p.maxTPPct / 100)),
     maxEndDays: opts.maxEndDays,
     preset: opts.preset,
     sizing: pctSizing ? 'equityPct' : 'fixed',
@@ -198,20 +231,96 @@ function planFromBest(best: GridOptCandidate, opts: {
           allocation: round2((pctSizing.equity * pctSizing.pct) / 100),
         }
       : {}),
-    moneyBehind: moneyBehindOf(opts.qtyPerGrid, opts.center, best.gridCount),
+    moneyBehind: moneyBehindOf(opts.qtyPerGrid, opts.center, config.gridCount),
     trendPct: opts.metrics.trendPct,
     rangePct: opts.metrics.rangePct,
     crossovers: opts.metrics.crossovers,
     backtest: {
-      totalPnl: round2(best.totalPnl),
-      realizedPnl: round2(best.realizedPnl),
-      openPnl: round2(best.openPnl),
-      maxDrawdown: round2(best.maxDrawdown),
-      fillsCount: best.fillsCount,
-      openLots: best.openLots,
-      winRate: best.winRate,
-      score: round2(best.score),
+      totalPnl: round2(stats.totalPnl),
+      realizedPnl: round2(stats.realizedPnl),
+      openPnl: round2(stats.openPnl),
+      maxDrawdown: round2(stats.maxDrawdown),
+      fillsCount: stats.fillsCount,
+      openLots: stats.openLots,
+      winRate: stats.winRate,
+      score: round2(stats.score),
     },
+  }
+}
+
+/**
+ * v2.12.70 — resolve THIS symbol's qty per level from the user's sizing vs a
+ * config's level count (the AI engine reuses the EXACT same rules — sizing is
+ * never the model's call). equityPct: qty = allocation / (center × levels);
+ * stocks floor to whole shares (skip with the honest minimum % when even 1
+ * share cannot be funded); crypto floors to 8 decimals + the broker's $1
+ * notional minimum per level order.
+ */
+export function resolveQtyFromSizing(
+  sizing: GridAutoSizing,
+  symbol: string,
+  center: number,
+  gridCount: number,
+  isCrypto: boolean,
+): { qtyPerGrid: number; sizingSkip: string | null } {
+  if (sizing.mode === 'fixed') return { qtyPerGrid: sizing.qty, sizingSkip: null }
+  const allocation = (sizing.equity * sizing.pct) / 100
+  const rawQty = allocation / (center * gridCount)
+  if (!isCrypto) {
+    const q = Math.floor(rawQty)
+    if (q < 1) {
+      const minPct = Math.ceil(((center * gridCount) / sizing.equity) * 100)
+      return {
+        qtyPerGrid: 0,
+        sizingSkip:
+          `${sizing.pct}% of equity ($${round2(allocation)}) cannot fund a whole-share ${symbol} grid — ` +
+          `${gridCount} levels × $${round2(center)} needs ≥ $${round2(center * gridCount)} ` +
+          `(≥ ${minPct}% of equity) for even 1 share per level`,
+      }
+    }
+    return { qtyPerGrid: q, sizingSkip: null }
+  }
+  const q = floor8(rawQty)
+  if (!(q > 0) || q * center < CRYPTO_MIN_NOTIONAL) {
+    const minPct = Math.max(0.1, Math.ceil(((CRYPTO_MIN_NOTIONAL * gridCount) / sizing.equity) * 1000) / 10)
+    return {
+      qtyPerGrid: 0,
+      sizingSkip:
+        `${sizing.pct}% of equity ($${round2(allocation)}) is below the broker minimum for ${symbol} — ` +
+        `each of the ${gridCount} level orders needs ≥ $${CRYPTO_MIN_NOTIONAL} notional ` +
+        `(≥ ${minPct}% of equity at this level count)`,
+    }
+  }
+  return { qtyPerGrid: q, sizingSkip: null }
+}
+
+/** Rescale the LINEAR money metrics from a reference qty to the resolved qty
+ *  (fills/winRate/openLots are counts — unchanged; the sweep's ranking is
+ *  qty-invariant, so the rescale is exact). Returns the input plus a `score`
+ *  computed at the RESCALED scale — the input never needs to carry one
+ *  (GridOptCandidate has it, GridBacktestStats does not). Shared by both
+ *  engines. */
+export function rescaleMoneyMetrics<
+  T extends {
+    totalPnl: number
+    realizedPnl: number
+    openPnl: number
+    maxDrawdown: number
+    fillsCount: number
+    openLots: number
+    winRate: number
+  },
+>(m: T, k: number): T & { score: number } {
+  if (k === 1 || !Number.isFinite(k) || k <= 0) {
+    return { ...m, score: m.totalPnl - 0.5 * m.maxDrawdown }
+  }
+  return {
+    ...m,
+    totalPnl: m.totalPnl * k,
+    realizedPnl: m.realizedPnl * k,
+    openPnl: m.openPnl * k,
+    maxDrawdown: m.maxDrawdown * k,
+    score: m.totalPnl * k - 0.5 * m.maxDrawdown * k,
   }
 }
 
@@ -297,51 +406,29 @@ export function analyzeGridForSymbol(input: {
   }
 
   // ---- resolve THIS symbol's qty from the sizing mode vs the winner ----
+  // (v2.12.70 — the resolution rules live in resolveQtyFromSizing so the AI
+  // engine applies the EXACT same sizing; the rescale is shared too)
   let qtyPerGrid: number
   let best = sweep.best
   let sizingSkip: string | null = null
   if (sizing.mode === 'fixed') {
     qtyPerGrid = sizing.qty
   } else {
-    const allocation = (sizing.equity * sizing.pct) / 100
-    const rawQty = allocation / (center * best.gridCount)
-    if (!isCrypto) {
-      qtyPerGrid = Math.floor(rawQty)
-      if (qtyPerGrid < 1) {
-        const minPct = Math.ceil(((center * best.gridCount) / sizing.equity) * 100)
-        sizingSkip =
-          `${sizing.pct}% of equity ($${round2(allocation)}) cannot fund a whole-share ${symbol} grid — ` +
-          `${best.gridCount} levels × $${round2(center)} needs ≥ $${round2(center * best.gridCount)} ` +
-          `(≥ ${minPct}% of equity) for even 1 share per level`
-        qtyPerGrid = 0
-      }
-    } else {
-      qtyPerGrid = floor8(rawQty)
-      if (!(qtyPerGrid > 0) || qtyPerGrid * center < CRYPTO_MIN_NOTIONAL) {
-        const minPct = Math.max(0.1, Math.ceil(((CRYPTO_MIN_NOTIONAL * best.gridCount) / sizing.equity) * 1000) / 10)
-        sizingSkip =
-          `${sizing.pct}% of equity ($${round2(allocation)}) is below the broker minimum for ${symbol} — ` +
-          `each of the ${best.gridCount} level orders needs ≥ $${CRYPTO_MIN_NOTIONAL} notional ` +
-          `(≥ ${minPct}% of equity at this level count)`
-        qtyPerGrid = 0
-      }
-    }
+    const r = resolveQtyFromSizing(sizing, symbol, center, sweep.best.gridCount, isCrypto)
+    qtyPerGrid = r.qtyPerGrid
+    sizingSkip = r.sizingSkip
     if (qtyPerGrid > 0 && sweepQty !== qtyPerGrid) {
       // rescale the linear money metrics from the reference qty to the
       // resolved qty (fills/winRate/openLots are counts — unchanged)
-      const k = qtyPerGrid / sweepQty
-      best = {
-        ...best,
-        totalPnl: best.totalPnl * k,
-        realizedPnl: best.realizedPnl * k,
-        openPnl: best.openPnl * k,
-        maxDrawdown: best.maxDrawdown * k,
-        score: best.totalPnl * k - 0.5 * best.maxDrawdown * k,
-      }
+      best = rescaleMoneyMetrics(best, qtyPerGrid / sweepQty)
     }
   }
 
-  const plan = planFromBest(best, {
+  const plan = planFromConfig(
+    // the sweep's configs are arithmetic — GridOptCandidate carries no spacing
+    { lowerPrice: best.lowerPrice, upperPrice: best.upperPrice, gridCount: best.gridCount, spacing: 'arithmetic' as const },
+    best,
+    {
     symbol,
     center,
     windowDays,
