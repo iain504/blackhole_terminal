@@ -4534,4 +4534,4 @@ removed afterwards; the user's `akin` account untouched. Lint clean.
   - mock valid reply with 1,747-char rationale (v2.12.68 would slice at 1,200 mid-sentence) → renders COMPLETE (DOM probe renderedLen=1747, ends with the final sentence), no note;
   - clean demo-refusal path still honest (AAPL demo feed → 400 "No live historical data…");
   - auto-scroll lands the proposal in view; dialog bottom (params/stats/Apply/Start grid) reachable by scroll; zero console/page errors.
-- package.json 2.12.69 (version.ts re-stamped by predev). Local commit only — push needs a fresh PAT (previous one revoked).
+- package.json 2.12.69 (version.ts re-stamped by predev). PUSHED 2026-12-23: user supplied a fresh PAT → one-shot askpass helper (deleted after use, token never in git config) → `9944493..f9cf149 main -> main`; origin/main now at f9cf149, local/remote in sync. As with every PAT pasted in chat: revoke it once done if desired.
