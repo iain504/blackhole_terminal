@@ -4515,3 +4515,23 @@ removed afterwards; the user's `akin` account untouched. Lint clean.
   - "Apply to form — review, adjust, then Start grid": fills lower/upper/count/spacing/direction + SL/TP percent guards (slOn/tpOn follow the proposal) — every field stays editable, Start grid remains the ONLY confirm; nothing auto-starts; backtest state cleared (stale).
 - QA: lint clean; tsc zero NEW errors (105 pre-existing elsewhere); bun pipeline test on synthetic bars — study text complete (indicators + HTF 1h/4h structure/S-R), optimizer sweeps, fenced-JSON parse OK, garbage + out-of-window ranges rejected (strict fix applied after first pass caught clamping); agent-browser E2E with fresh TOTP account: two-click grid dialog → AI panel with side toggle → demo-data ask returns the honest refusal (fetchBacktestBars contract) → network-mocked ai response renders the full proposal card (badge/rationale/risks/params grid/sim tiles/study snapshot) → Apply to form verified by DOM probe (lower=234, upper=246, count=10, SL% 8 ON, TP% 12 ON, both DirectionToggles pressed=Buy only) + screenshots; dev.log clean. Live-LLM path unverifiable in sandbox (no AI lane keys) — the fallback lane IS the verified path.
 - package.json 2.12.68. Push via the user-supplied PAT (one-shot URL, not stored in git config).
+
+## 2026-12-23 ~13:20 — v2.12.69: grid AI advisor truncation fix — salvage cut JSON, honest truncation note, no mid-sentence display slice, auto-reveal result
+
+- User: "AI Advisor顯示ai 回覆結果會中間截斷. Scroll bar各下拉也沒有顯示到剩下既內容." (AI reply text ends mid-sentence; scrolling reveals nothing — the rest was never there).
+- Root cause chain (NOT a CSS clip — the dialog's max-h-[92vh] overflow-y-auto scrolls fine):
+  1. route budget max_tokens=700 was too tight for the prompt it ships (number-citing rationale + risks + params JSON; reasoning lanes burn the same budget) → the JSON got cut MID-STRING;
+  2. extractJson demanded a CLEAN parse → a cut answer cost the WHOLE reply → optimizer fallback;
+  3. parseAiGridAdvice sliced rationale/risks at 1,200 chars → a verbose-but-valid answer was hard-cut MID-SENTENCE in the UI (scrolling can't reveal sliced-off text — exactly the report).
+- src/lib/grid-ai.ts:
+  - NEW repairTruncatedJson(): walk tracking string/escape state + open-container stack, then close what the cap cut open in reverse — dangling backslash dropped, partial \uXXXX escape (1–3 hex) stripped, dangling comma/whitespace before closes trimmed; caller still JSON.parse()s (garbage ⇒ honest fallback). bun smoke-tested all cut positions (mid-string, mid-params-after-comma, mid-number, mid-escape, dangling backslash, complete-JSON+trailing-prose stays on the clean path).
+  - extractJson → {obj, truncated}: clean parse first; repair path only on failure; truncated=true ONLY when salvage was used.
+  - AiGridAdvice gains required truncated flag; slice guards 1,200 → 4,000 (HTTP-payload bound, not a display bound).
+- src/app/api/grid/ai-advice/route.ts: max_tokens 700 → 1500; advice.truncated ⇒ honest note ("The model hit its token cap mid-answer — the reply was salvaged, so the rationale/risks may end early while the params above are complete. Ask again for a fuller write-up."); optimizer fallback sets truncated:false. finish_reason exposure in llm.ts considered and dropped (advice.truncated is the accurate signal — a length-cut that lands in trailing prose parses cleanly and is complete).
+- GridTradeDialog: aiResultRef + effect → scrollIntoView({behavior:'smooth', block:'nearest'}) when the proposal lands — the block grows below the fold and used to LOOK cut at the dialog's bottom edge until manual scrolling.
+- E2E (agent-browser, throwaway TOTP account, BTC/USD live Binance feed, throwaway mock OpenAI lane on :3030 with mode switch):
+  - mock reply cut mid-`risks` AFTER params (finish_reason=length style) → v2.12.68 would discard the whole answer; now renders as "AI proposal" + the salvage note + full rationale + truncated-but-flagged risks + complete params grid (mock range outside ±75% sanity window correctly REJECTED first — sanitizer contract holds);
+  - mock valid reply with 1,747-char rationale (v2.12.68 would slice at 1,200 mid-sentence) → renders COMPLETE (DOM probe renderedLen=1747, ends with the final sentence), no note;
+  - clean demo-refusal path still honest (AAPL demo feed → 400 "No live historical data…");
+  - auto-scroll lands the proposal in view; dialog bottom (params/stats/Apply/Start grid) reachable by scroll; zero console/page errors.
+- package.json 2.12.69 (version.ts re-stamped by predev). Local commit only — push needs a fresh PAT (previous one revoked).

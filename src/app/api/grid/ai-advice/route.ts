@@ -9,7 +9,11 @@
 //      pivots, HTF ATR%, Volume-Profile POC/VA),
 //   3. runs the deterministic optimizer sweep for GROUNDING numbers,
 //   4. asks the configured LLM lane for a STRICT-JSON grid proposal for the
-//      chosen side (range + levels + spacing + optional SL/TP % guards),
+//      chosen side (range + levels + spacing + optional SL/TP % guards) —
+//      v2.12.69: the budget is 1500 tokens (was 700): the JSON asks for a
+//      number-citing rationale + risks + params, and a lane that thinks
+//      (reasoning tokens burn the same budget) got cut MID-JSON at 700, which
+//      surfaced as the AI answer ending mid-sentence in the dialog;
 //   5. sanitises the proposal against the SAME rules POST /api/grid enforces
 //      and backtests it — the UI renders the proposal as EDITABLE form values
 //      plus the sim stats; the user adjusts and confirms (Start grid) there.
@@ -146,12 +150,19 @@ export async function POST(req: NextRequest) {
             { role: 'user', content: dataBlock },
           ],
           temperature: 0.3,
-          max_tokens: 700,
+          // 1500 — headroom for a verbose JSON (number-citing rationale +
+          // risks + params) and for lanes whose reasoning burns the same
+          // budget. A cut answer is no longer fatal: parseAiGridAdvice
+          // salvages what was emitted and flags it truncated (note below).
+          max_tokens: 1500,
         })
         const text = completion.choices?.[0]?.message?.content?.trim() ?? ''
         advice = parseAiGridAdvice(text, center, direction)
         if (advice) {
           source = 'ai'
+          if (advice.truncated) {
+            note = 'The model hit its token cap mid-answer — the reply was salvaged, so the rationale/risks may end early while the params above are complete. Ask again for a fuller write-up.'
+          }
         } else {
           note = 'AI answer was not usable (no valid JSON params) — returning the deterministic optimizer result.'
         }
@@ -179,6 +190,7 @@ export async function POST(req: NextRequest) {
           slPercent: null,
           tpPercent: null,
         },
+        truncated: false,
       }
     }
 

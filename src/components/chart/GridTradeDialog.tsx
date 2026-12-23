@@ -474,6 +474,13 @@ export default function GridTradeDialog({
   const [aiError, setAiError] = useState<string | null>(null)
   const [ai, setAi] = useState<AiAdviceResponse | null>(null)
   const [aiStudyOpen, setAiStudyOpen] = useState(false)
+  // The answer grows the dialog BELOW the fold — without this the proposal
+  // looks cut off at the dialog's bottom edge (v2.12.69 bug report). Reveal
+  // the whole result block with minimal scroll as soon as it lands.
+  const aiResultRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (ai && !aiRunning) aiResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }, [ai, aiRunning])
 
   // (re)initialize every time the dialog opens — from the edit target when
   // editing, otherwise from the picked range. editGrid is read through a ref so
@@ -1409,7 +1416,7 @@ export default function GridTradeDialog({
           )}
 
           {ai && !aiRunning && (
-            <div className="border-t border-zinc-800/60 px-2.5 py-2">
+            <div ref={aiResultRef} className="border-t border-zinc-800/60 px-2.5 py-2">
               <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                 <Badge variant="outline" className={cn('text-[10px]', ai.source === 'ai' ? 'border-violet-500/50 text-violet-300' : 'border-amber-500/50 text-amber-300')}>
                   {ai.source === 'ai' ? 'AI proposal' : 'Optimizer fallback'}

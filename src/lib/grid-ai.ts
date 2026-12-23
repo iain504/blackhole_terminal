@@ -12,11 +12,16 @@
 //
 // 2. parseAiGridAdvice() + sanitizeAiParams() — the LLM answers with STRICT
 //    JSON; real lanes sometimes wrap it in prose or fences, so extraction is
-//    defensive (fences stripped, first-to-last brace scan). Every number is
-//    clamped and re-validated with the SAME rules the create-grid endpoint
-//    enforces (validateGridConfig) — a hallucinated range can never reach the
-//    form or the sim: on any nonsense the advice falls back to the
-//    deterministic optimizer winner with source='optimizer'.
+//    defensive (fences stripped, first-to-last brace scan). A lane that hits
+//    its token cap MID-ANSWER (finish_reason=length) used to cost the WHOLE
+//    answer — v2.12.69 adds repairTruncatedJson(): open strings/containers
+//    are closed so the fields ALREADY emitted are salvaged and the reply is
+//    flagged truncated=true (the route turns that into an honest note).
+//    Every number is clamped and re-validated with the SAME rules the
+//    create-grid endpoint enforces (validateGridConfig) — a hallucinated
+//    range can never reach the form or the sim: on any nonsense the advice
+//    falls back to the deterministic optimizer winner with
+//    source='optimizer'.
 import type { Bar } from '@/lib/market-types'
 import { aggregateBars, pivotLevels } from '@/lib/mtf'
 import {
@@ -162,20 +167,83 @@ export interface AiGridAdvice {
   rationale: string
   risks: string
   params: AiGridParams
+  /** true = the reply was cut at the model's token cap and salvaged — the
+   *  route surfaces an honest note instead of silently short text. */
+  truncated: boolean
 }
 
-/** Pull the first JSON object out of a possibly chatty LLM answer. */
-function extractJson(text: string): Record<string, unknown> | null {
+/**
+ * Best-effort repair of a JSON object CUT MID-STREAM (the model hit its token
+ * cap): walk the text tracking string/escape state and the stack of open
+ * containers, then close whatever was still open in reverse order — so
+ * `{"rationale":"…` becomes parseable and the fields already emitted are
+ * salvaged instead of discarding the whole answer. The caller still
+ * JSON.parse()s the result — a repair that yields garbage parses as null and
+ * the caller falls back honestly.
+ */
+function repairTruncatedJson(s: string): string {
+  const stack: string[] = []
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === '\\') esc = true
+      else if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') { inStr = true; continue }
+    if (c === '{' || c === '[') stack.push(c)
+    else if ((c === '}' || c === ']') && stack.length) stack.pop()
+  }
+  let out = s
+  if (inStr) {
+    if (esc) {
+      // the cut landed on a dangling backslash — drop it so the closing quote
+      // below re-parses
+      out = out.slice(0, -1)
+    }
+    // a cut can also land INSIDE a \uXXXX escape (1-3 hex digits emitted) —
+    // strip the partial escape; a COMPLETE trailing \uXXXX never matches
+    // (the $ anchor needs the string to end inside the escape)
+    out = out.replace(/\\u[0-9a-fA-F]{1,3}$/, '')
+    out += '"'
+  } else {
+    // cut landed BETWEEN fields — a dangling `,` (e.g. `"lowerPrice":100,`)
+    // or whitespace before the closes below would kill JSON.parse
+    out = out.replace(/[,\s]+$/, '')
+  }
+  for (let i = stack.length - 1; i >= 0; i--) out += stack[i] === '{' ? '}' : ']'
+  return out
+}
+
+/**
+ * Pull the first JSON object out of a possibly chatty LLM answer. Tolerates
+ * fences/prose around it AND a mid-answer token-cap cut (repair path). The
+ * `truncated` flag is true ONLY when the repair path was used — a clean parse
+ * (complete JSON, possibly with trailing prose) reports false.
+ */
+function extractJson(text: string): { obj: Record<string, unknown>; truncated: boolean } | null {
   const cleaned = text.replace(/```(?:json)?/gi, '').trim()
   const start = cleaned.indexOf('{')
+  if (start < 0) return null
   const end = cleaned.lastIndexOf('}')
-  if (start < 0 || end <= start) return null
-  try {
-    const obj = JSON.parse(cleaned.slice(start, end + 1))
-    return obj && typeof obj === 'object' ? (obj as Record<string, unknown>) : null
-  } catch {
-    return null
+  if (end > start) {
+    try {
+      const obj = JSON.parse(cleaned.slice(start, end + 1))
+      if (obj && typeof obj === 'object') return { obj: obj as Record<string, unknown>, truncated: false }
+    } catch {
+      // fall through to the repair path
+    }
   }
+  try {
+    const obj = JSON.parse(repairTruncatedJson(cleaned.slice(start)))
+    if (obj && typeof obj === 'object') return { obj: obj as Record<string, unknown>, truncated: true }
+  } catch {
+    // unrepairable — caller falls back
+  }
+  return null
 }
 
 const clampInt = (v: unknown, min: number, max: number): number | null => {
@@ -231,18 +299,26 @@ export function sanitizeAiParams(
   }
 }
 
-/** Parse the model's answer into advice; null = unusable (fallback path). */
+/** Parse the model's answer into advice; null = unusable (fallback path).
+ *  The 4,000-char guards are an HTTP-payload bound, not a display bound —
+ *  at the 1,200 chars v2.12.68 used, a number-citing rationale got cut
+ *  MID-SENTENCE in the UI (and no scroll can reveal what was sliced off). */
 export function parseAiGridAdvice(
   text: string,
   center: number,
   direction: 'both' | 'buy' | 'sell',
 ): AiGridAdvice | null {
-  const obj = extractJson(text)
-  if (!obj) return null
-  const params = sanitizeAiParams(obj.params ?? obj, center, direction)
+  const ex = extractJson(text)
+  if (!ex) return null
+  const params = sanitizeAiParams(ex.obj.params ?? ex.obj, center, direction)
   if (!params) return null
-  const rationale = typeof obj.rationale === 'string' ? obj.rationale.slice(0, 1_200) : ''
-  const risks = typeof obj.risks === 'string' ? obj.risks.slice(0, 1_200) : ''
+  const rationale = typeof ex.obj.rationale === 'string' ? ex.obj.rationale.slice(0, 4_000) : ''
+  const risks = typeof ex.obj.risks === 'string' ? ex.obj.risks.slice(0, 4_000) : ''
   if (!rationale && !risks) return null
-  return { rationale: rationale || '(no rationale given)', risks: risks || '(no risks given)', params }
+  return {
+    rationale: rationale || '(no rationale given)',
+    risks: risks || '(no risks given)',
+    params,
+    truncated: ex.truncated,
+  }
 }
