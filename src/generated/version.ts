@@ -2,13 +2,13 @@
 // Re-stamped on every `bun run dev` / `bun run build` (predev/prebuild):
 // base = package.json version · build = git commit count · sha = HEAD.
 export const APP_VERSION = {
-  base: '2.12.65',
-  build: 351,
-  sha: '857bc63',
+  base: '2.12.68',
+  build: 353,
+  sha: '7fd3ded',
   branch: 'main',
-  commitDate: '2026-12-18T00:29:56Z',
-  full: '2.12.65+351.857bc63',
-  display: 'v2.12.65+351',
+  commitDate: '2026-12-23T11:32:36Z',
+  full: '2.12.68+353.7fd3ded',
+  display: 'v2.12.68+353',
 } as const
 
 export type AppVersion = typeof APP_VERSION

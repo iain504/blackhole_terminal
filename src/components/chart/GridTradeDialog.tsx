@@ -18,7 +18,7 @@
 // config over 7/30/90/365 days and renders stat tiles + a P/L sparkline +
 // a collapsible fills table. The dialog is draggable by its header (Task 10-b).
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { LayoutGrid, TriangleAlert, GripHorizontal, FlaskConical, ChevronDown, CircleAlert, FileUp, Sparkles } from 'lucide-react'
+import { LayoutGrid, TriangleAlert, GripHorizontal, FlaskConical, ChevronDown, CircleAlert, FileUp, Sparkles, Bot } from 'lucide-react'
 import { TaijiSpinner } from '@/components/theme/TaoistLoader'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -434,6 +434,47 @@ export default function GridTradeDialog({
   const [optError, setOptError] = useState<string | null>(null)
   const [optNote, setOptNote] = useState<string | null>(null)
 
+  // ---- AI advisor state (v2.12.68) — asks the configured LLM lane for a
+  // grid proposal tuned to the SELECTED side, shows rationale + risks + the
+  // proposal's own backtest stats, and "Apply to form" fills the EDITABLE
+  // form (user adjusts before confirming Start grid — nothing auto-starts).
+  interface AiAdviceResponse {
+    ok: boolean
+    symbol: string
+    direction: 'both' | 'buy' | 'sell'
+    days: number
+    timeframe: string
+    center: number
+    source: 'ai' | 'optimizer'
+    note: string | null
+    study: string
+    advice: {
+      rationale: string
+      risks: string
+      params: {
+        lowerPrice: number
+        upperPrice: number
+        gridCount: number
+        spacing: 'arithmetic' | 'geometric'
+        slPercent: number | null
+        tpPercent: number | null
+      }
+    }
+    backtest: {
+      totalPnl: number
+      realizedPnl: number
+      openPnl: number
+      maxDrawdown: number
+      fillsCount: number
+      openLots: number
+      winRate: number
+    }
+  }
+  const [aiRunning, setAiRunning] = useState(false)
+  const [aiError, setAiError] = useState<string | null>(null)
+  const [ai, setAi] = useState<AiAdviceResponse | null>(null)
+  const [aiStudyOpen, setAiStudyOpen] = useState(false)
+
   // (re)initialize every time the dialog opens — from the edit target when
   // editing, otherwise from the picked range. editGrid is read through a ref so
   // a parent re-creating the object per render can never reset the user's edits.
@@ -458,6 +499,9 @@ export default function GridTradeDialog({
     setImportOpen(!eg && !!openImportRef.current)
     setOptError(null)
     setOptNote(null)
+    setAi(null)
+    setAiError(null)
+    setAiStudyOpen(false)
     if (eg) {
       setLower(to2dpStr(String(eg.lowerPrice)))
       setUpper(to2dpStr(String(eg.upperPrice)))
@@ -743,6 +787,72 @@ export default function GridTradeDialog({
     } finally {
       setOptRunning(false)
     }
+  }
+
+  // ---- AI advisor (v2.12.68): the side is picked FIRST (the DirectionToggle
+  // in the panel shares the form's `direction` state), then the route studies
+  // the chart's indicators + higher timeframes + the optimizer sweep and
+  // answers with a proposal for THAT side. Nothing auto-starts: the result
+  // fills the editable form only when the user presses "Apply to form".
+  const runAiAdvice = async () => {
+    setAiRunning(true)
+    setAiError(null)
+    setAi(null)
+    try {
+      const res = await fetch('/api/grid/ai-advice', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          symbol,
+          direction,
+          qtyPerGrid: qtyN > 0 ? qtyN : isCrypto ? 0.01 : 1,
+          spacing,
+          days: Number(btDays),
+        }),
+      })
+      const json = (await res.json().catch(() => null)) as (AiAdviceResponse & { error?: string }) | null
+      if (!res.ok || !json?.ok) {
+        const msg = json?.error || (res.status === 429 ? 'Rate limited — try again shortly' : `HTTP ${res.status}`)
+        setAiError(msg)
+        toast({ title: 'AI advise failed', description: msg, variant: 'destructive' })
+        return
+      }
+      setAi(json)
+      if (json.note) setOptNote(json.note)
+    } catch {
+      setAiError('Network error')
+      toast({ title: 'AI advise failed', description: 'Network error', variant: 'destructive' })
+    } finally {
+      setAiRunning(false)
+    }
+  }
+
+  // Fill the whole form from the AI proposal — every field stays editable and
+  // Start grid still re-validates server-side. SL/TP guards follow the
+  // proposal (percent basis) and can be re-toggled off before starting.
+  const applyAiAdvice = () => {
+    if (!ai) return
+    const p = ai.advice.params
+    setLower(to2dpStr(String(p.lowerPrice)))
+    setUpper(to2dpStr(String(p.upperPrice)))
+    setGridCount(String(p.gridCount))
+    setSpacing(p.spacing)
+    setDirection(ai.direction)
+    setSlOn(p.slPercent != null)
+    setSlBasis('percent')
+    setSlPct(p.slPercent != null ? String(p.slPercent) : '')
+    setSlPrice('')
+    setTpOn(p.tpPercent != null)
+    setTpBasis('percent')
+    setTpPct(p.tpPercent != null ? String(p.tpPercent) : '')
+    setTpPrice('')
+    setBt(null)
+    setBtRanConfig(null)
+    setBtFillsOpen(false)
+    toast({
+      title: 'AI proposal applied to form',
+      description: `${symbol} · ${p.gridCount} levels · ${fmtPrice(round2(p.lowerPrice))}–${fmtPrice(round2(p.upperPrice))} — review, adjust, then Start grid`,
+    })
   }
 
   // ---- setup import (Task 10-f) ----
@@ -1251,6 +1361,146 @@ export default function GridTradeDialog({
           )}
           {optNote && (
             <p className="border-t border-zinc-800/60 px-2.5 py-2 text-[10px] leading-relaxed text-amber-300/90">{optNote}</p>
+          )}
+        </div>
+
+        {/* AI advisor (v2.12.68) — the side is picked FIRST via the shared
+            DirectionToggle (bound to the same `direction` state as the form),
+            then "Ask AI advise" sends the side so the model tunes the proposal
+            for exactly it. The answer renders as a PROPOSAL: rationale, risks,
+            its own backtest stats and an "Apply to form" button — the form is
+            the adjustment surface, Start grid stays the only confirm. */}
+        <div className="rounded border border-zinc-800/70 bg-zinc-950/60">
+          <div className="flex flex-wrap items-center gap-2 px-2.5 py-2">
+            <Bot className="h-3.5 w-3.5 shrink-0 text-violet-400" aria-hidden />
+            <span className="text-[11px] font-medium text-zinc-300">AI advisor</span>
+            <span className="flex items-center gap-1.5">
+              <span className="text-[10px] text-zinc-500">Side</span>
+              <DirectionToggle value={direction} onChange={setDirection} disabled={aiRunning} />
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-[11px] text-violet-300 hover:bg-violet-500/10 hover:text-violet-200"
+              disabled={aiRunning || !qtyOk}
+              onClick={() => void runAiAdvice()}
+            >
+              {aiRunning ? <TaijiSpinner className="h-3 w-3" aria-hidden /> : <Bot className="h-3 w-3" aria-hidden />}
+              Ask AI advise
+            </Button>
+            {!qtyOk && <span className="text-[10px] text-zinc-600">valid quantity required</span>}
+            {qtyOk && !ai && !aiRunning && (
+              <span className="text-[10px] text-zinc-600">studies indicators + HTF, then proposes · on {btDays}d</span>
+            )}
+          </div>
+
+          {aiError && (
+            <p className="flex items-start gap-1 px-2.5 pb-2 text-[11px] text-rose-400">
+              <CircleAlert className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+              {aiError}
+            </p>
+          )}
+
+          {aiRunning && (
+            <p className="border-t border-zinc-800/60 px-2.5 py-2 text-[10px] text-violet-300/90">
+              Studying the chart — indicators, higher timeframes, optimizer sweep… this can take up to a minute.
+            </p>
+          )}
+
+          {ai && !aiRunning && (
+            <div className="border-t border-zinc-800/60 px-2.5 py-2">
+              <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                <Badge variant="outline" className={cn('text-[10px]', ai.source === 'ai' ? 'border-violet-500/50 text-violet-300' : 'border-amber-500/50 text-amber-300')}>
+                  {ai.source === 'ai' ? 'AI proposal' : 'Optimizer fallback'}
+                </Badge>
+                <span className="text-[10px] text-zinc-500">
+                  {ai.symbol} · side {ai.direction === 'both' ? 'both sides' : ai.direction === 'buy' ? 'buy only' : 'sell only'} · {ai.days}d/{ai.timeframe}
+                </span>
+              </div>
+              {ai.note && (
+                <p className="mb-1.5 text-[10px] leading-relaxed text-amber-300/90">{ai.note}</p>
+              )}
+
+              <p className="text-[11px] leading-relaxed text-zinc-300">{ai.advice.rationale}</p>
+              <p className="mt-1 flex items-start gap-1 text-[10px] leading-relaxed text-amber-400/90">
+                <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+                {ai.advice.risks}
+              </p>
+
+              {/* proposal → form mapping — the exact fields Start grid sends */}
+              <div className="mt-2 grid grid-cols-2 gap-1.5 rounded border border-zinc-800/70 bg-zinc-900/50 px-2 py-1.5 text-[11px] tabular-nums sm:grid-cols-3">
+                <div>
+                  <p className={BT_TILE_LABEL}>Range</p>
+                  <p className="font-semibold text-zinc-200">{fmtPrice(round2(ai.advice.params.lowerPrice))} → {fmtPrice(round2(ai.advice.params.upperPrice))}</p>
+                </div>
+                <div>
+                  <p className={BT_TILE_LABEL}>Levels</p>
+                  <p className="font-semibold text-zinc-200">{ai.advice.params.gridCount}</p>
+                </div>
+                <div>
+                  <p className={BT_TILE_LABEL}>Spacing</p>
+                  <p className="font-semibold text-zinc-200">{ai.advice.params.spacing}</p>
+                </div>
+                <div>
+                  <p className={BT_TILE_LABEL}>Side</p>
+                  <p className="font-semibold text-zinc-200">{DIRECTION_LABEL[ai.direction]}</p>
+                </div>
+                <div>
+                  <p className={BT_TILE_LABEL}>Max SL</p>
+                  <p className={cn('font-semibold', ai.advice.params.slPercent != null ? 'text-rose-300' : 'text-zinc-500')}>
+                    {ai.advice.params.slPercent != null ? `${trimNum(ai.advice.params.slPercent)}%` : 'none'}
+                  </p>
+                </div>
+                <div>
+                  <p className={BT_TILE_LABEL}>Max TP</p>
+                  <p className={cn('font-semibold', ai.advice.params.tpPercent != null ? 'text-emerald-300' : 'text-zinc-500')}>
+                    {ai.advice.params.tpPercent != null ? `${trimNum(ai.advice.params.tpPercent)}%` : 'none'}
+                  </p>
+                </div>
+              </div>
+
+              {/* the proposal's own engine-parity sim — same stats the
+                  Backtest panel reports for the same config */}
+              <div className="mt-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                <div className={BT_TILE}>
+                  <p className={BT_TILE_LABEL}>Proposal P/L</p>
+                  <p className={cn(BT_TILE_VALUE, pnlCls(ai.backtest.totalPnl))}>{signed(ai.backtest.totalPnl)}</p>
+                </div>
+                <div className={BT_TILE}>
+                  <p className={BT_TILE_LABEL}>Max drawdown</p>
+                  <p className={cn(BT_TILE_VALUE, 'text-rose-400')}>{Number(ai.backtest.maxDrawdown ?? 0).toFixed(2)}</p>
+                </div>
+                <div className={BT_TILE}>
+                  <p className={BT_TILE_LABEL}>Fills</p>
+                  <p className={cn(BT_TILE_VALUE, 'text-zinc-200')}>{ai.backtest.fillsCount}</p>
+                </div>
+                <div className={BT_TILE}>
+                  <p className={BT_TILE_LABEL}>Win rate</p>
+                  <p className={cn(BT_TILE_VALUE, 'text-zinc-200')}>{ai.backtest.winRate != null ? `${Number(ai.backtest.winRate).toFixed(0)}%` : '—'}</p>
+                </div>
+              </div>
+
+              <Collapsible open={aiStudyOpen} onOpenChange={setAiStudyOpen} className="mt-1.5">
+                <CollapsibleTrigger className="flex w-full items-center gap-1 rounded px-0.5 py-1 text-[10px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300">
+                  <ChevronDown className={cn('h-3 w-3 transition-transform', aiStudyOpen && 'rotate-180')} aria-hidden />
+                  Study snapshot (indicators + HTF the AI read)
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <pre className="terminal-scroll mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap rounded border border-zinc-800/70 bg-zinc-950 px-2 py-1.5 font-mono text-[10px] leading-relaxed text-zinc-400">{ai.study}</pre>
+                </CollapsibleContent>
+              </Collapsible>
+
+              <Button
+                type="button"
+                size="sm"
+                className="mt-2 h-7 gap-1.5 bg-violet-600 px-2.5 text-[11px] text-white hover:bg-violet-500"
+                onClick={applyAiAdvice}
+              >
+                <Bot className="h-3 w-3" aria-hidden />
+                Apply to form — review, adjust, then Start grid
+              </Button>
+            </div>
           )}
         </div>
 
